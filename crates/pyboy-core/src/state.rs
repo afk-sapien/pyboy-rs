@@ -804,6 +804,9 @@ impl Machine {
                 };
             }
         }
+        if c.reading {
+            cart.fix_loaded_banks();
+        }
         c.byte(&mut mb.interaction.directional)?;
         c.byte(&mut mb.interaction.standard)?;
 

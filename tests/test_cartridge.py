@@ -15,7 +15,27 @@ def rom(carttype, banks=128):
     return bytes(data)
 
 
-@pytest.mark.parametrize("carttype", [0, 1, 2, 3, 5, 6, 8, 9, 0x11, 0x12, 0x13, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e])
+@pytest.mark.parametrize("carttype", [0, 8, 9])
+def test_cartridges_without_an_mbc_keep_fixed_rom_and_working_ram(carttype):
+    """Without an MBC the two ROM banks stay fixed. Types 0x08 and 0x09 wire
+    up to 8 KiB of RAM that always answers, and type 0x00 has none (Pan Docs,
+    "No MBC"). PyBoy 2.7.0 switches the upper bank and keeps the RAM off."""
+    native = Cartridge(rom(carttype))
+    rng = random.Random(carttype)
+    ram = bytearray(8192)
+    for _ in range(1000):
+        address = rng.choice([0, 0x100, 0x2100, 0x3100, 0x4000, 0x6000, 0xa123, 0xb234])
+        value = rng.randrange(256)
+        native.write(address, value, clock=0)
+        if carttype and address >= 0xa000:
+            ram[address - 0xa000] = value
+        for location in (0xa123, 0xb234):
+            assert native.read(location) == (ram[location - 0xa000] if carttype else 255)
+        assert (native.read(0x150), native.read(0x4150)) == (0, 1)
+    assert native.ram()[:8192] == ram
+
+
+@pytest.mark.parametrize("carttype", [1, 2, 3, 5, 6, 0x11, 0x12, 0x13, 0x19, 0x1a, 0x1b, 0x1c, 0x1d, 0x1e])
 def test_banking_and_ram_match_python(carttype, oracle):
     data = rom(carttype, 512 if carttype >= 0x19 else 128)
     native = Cartridge(data)

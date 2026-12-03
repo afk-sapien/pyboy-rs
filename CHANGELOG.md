@@ -18,6 +18,14 @@
   register, as a write to either sets it.
 - A save refuses a value too wide for its field, which would load as
   another value, where it wrote the low bytes.
+- Cartridge types 0x08 and 0x09, ROM and RAM with no MBC, read 0xFF from
+  their RAM, which started disabled with no register to enable it, and a
+  write of an even value other than 0 to 0x2000 to 0x3FFF put bank 0 at
+  0x4000 to 0x7FFF. As Pan Docs describe these cartridges, the RAM now
+  always answers and ROM writes change nothing. Type 0x00, ROM only, no
+  longer switches its upper ROM either, and ignores writes to 0xA000 to
+  0xBFFF, which no read returned. A state with the old registers loads with
+  bank 1 at 0x4000 and the RAM as the cartridge wires it.
 
 ## 0.2.0
 

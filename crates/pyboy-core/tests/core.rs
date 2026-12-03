@@ -245,19 +245,62 @@ fn the_ei_delay_and_the_halt_bug_survive_a_state_and_conflicts_are_refused() {
     }
 }
 
-/// An MBC5 cartridge of 512 ROM banks, 8 MiB. Each bank starts with its
-/// number, low byte first, so banks 1 and 257 differ in their second byte.
-fn mbc5_512_banks() -> Vec<u8> {
-    let mut rom = vec![0; 512 * 16384];
-    for bank in 0..512 {
+/// A cartridge of `banks` ROM banks with the header's type and RAM size
+/// codes. Each bank starts with its number, low byte first, so banks 1 and
+/// 257 differ in their second byte.
+fn cart_rom(banks: usize, carttype: u8, ram_code: u8) -> Vec<u8> {
+    let mut rom = vec![0; banks * 16384];
+    for bank in 0..banks {
         rom[bank * 16384..][..2].copy_from_slice(&(bank as u16).to_le_bytes());
     }
-    rom[0x147] = 0x19;
-    rom[0x148] = 8;
+    rom[0x147] = carttype;
+    rom[0x148] = banks.trailing_zeros() as u8 - 1;
+    rom[0x149] = ram_code;
     rom[0x14d] = rom[0x134..0x14d]
         .iter()
         .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
     rom
+}
+
+/// An MBC5 cartridge of 512 ROM banks, 8 MiB.
+fn mbc5_512_banks() -> Vec<u8> {
+    cart_rom(512, 0x19, 0)
+}
+
+#[test]
+fn rom_and_ram_without_a_mapper_reads_its_ram_and_ignores_rom_writes() {
+    // Types 0x08 and 0x09 wire up to 8 KiB of RAM through a decoder, with
+    // no MBC: the RAM always answers, and ROM writes select nothing. Type
+    // 0x00 has no RAM.
+    for (carttype, ram_code, ram) in [(0x08, 2, true), (0x09, 2, true), (0x00, 0, false)] {
+        let rom = cart_rom(2, carttype, ram_code);
+        let fresh = || Machine::new(rom.clone(), None, None, false, 48000).unwrap();
+        let mut machine = fresh();
+        for (address, value) in [(0x0000, 0x0a), (0x2000, 2), (0x4000, 1), (0x6000, 1)] {
+            machine.write(address, value);
+        }
+        assert_eq!(machine.read(0x4000), 1, "type {carttype:#04x}");
+        machine.write(0xa000, 0x5a);
+        machine.write(0xbfff, 0xa5);
+        let expected = if ram { [0x5a, 0xa5] } else { [0xff, 0xff] };
+        assert_eq!([machine.read(0xa000), machine.read(0xbfff)], expected);
+
+        // A state keeps the RAM. A state with the RAM disabled or bank 0 in
+        // the upper window, as PyBoy and 0.2.0 save it, loads with the RAM
+        // answering and bank 1 there.
+        let state = machine.save_state().unwrap();
+        let mut loaded = fresh();
+        loaded.load_state(&state).unwrap();
+        assert_eq!([loaded.read(0xa000), loaded.read(0xbfff)], expected);
+        assert_eq!(loaded.save_state().unwrap(), state);
+        machine.mb.cartridge.rambank_enabled = !ram;
+        machine.mb.cartridge.rombank_selected = 0;
+        let old = machine.save_state().unwrap();
+        loaded.load_state(&old).unwrap();
+        assert_eq!(loaded.read(0x4000), 1);
+        assert_eq!([loaded.read(0xa000), loaded.read(0xbfff)], expected);
+        assert_eq!(loaded.save_state().unwrap(), state);
+    }
 }
 
 #[test]
