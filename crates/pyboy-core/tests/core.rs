@@ -128,10 +128,11 @@ fn every_state_carries_the_section_and_a_state_without_it_loads() {
     assert_eq!(machine.state_body(&body).unwrap(), body);
     let section = &state[body.len()..];
     assert!(SECTION_SINCE.windows(2).all(|pair| pair[0] <= pair[1]));
-    let [major, minor, patch] = SECTION_SINCE[usize::from(SECTION_VERSION) - 1];
+    // A state that needs no field newer than version 3 is saved as version
+    // 3, the bytes 0.2.0 saves.
     let mut header = b"PBRS".to_vec();
-    header.extend(SECTION_VERSION.to_le_bytes());
-    header.extend([major, minor, patch]);
+    header.extend(3u16.to_le_bytes());
+    header.extend(SECTION_SINCE[2]);
     header.extend(11u32.to_le_bytes());
     assert_eq!(section[..13], header);
     // Version 1 with no copy in progress: 8 bytes of stall, then the mode.
@@ -242,6 +243,89 @@ fn the_ei_delay_and_the_halt_bug_survive_a_state_and_conflicts_are_refused() {
         let error = machine.load_state(&state).unwrap_err();
         assert!(error.contains("CPU state"), "{error}");
     }
+}
+
+/// An MBC5 cartridge of 512 ROM banks, 8 MiB. Each bank starts with its
+/// number, low byte first, so banks 1 and 257 differ in their second byte.
+fn mbc5_512_banks() -> Vec<u8> {
+    let mut rom = vec![0; 512 * 16384];
+    for bank in 0..512 {
+        rom[bank * 16384..][..2].copy_from_slice(&(bank as u16).to_le_bytes());
+    }
+    rom[0x147] = 0x19;
+    rom[0x148] = 8;
+    rom[0x14d] = rom[0x134..0x14d]
+        .iter()
+        .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
+    rom
+}
+
+#[test]
+fn an_mbc5_rom_bank_above_255_survives_a_state() {
+    let rom = mbc5_512_banks();
+    let fresh = || Machine::new(rom.clone(), None, None, false, 48000).unwrap();
+    let window = |machine: &mut Machine| [machine.read(0x4000), machine.read(0x4001)];
+    // Bank 257: the low 8 bits at 0x2000 and bit 8 at 0x3000.
+    let mut machine = fresh();
+    machine.write(0x2000, 1);
+    machine.write(0x3000, 1);
+    assert_eq!(window(&mut machine), [1, 1]);
+    let state = machine.save_state().unwrap();
+    let mut loaded = fresh();
+    loaded.load_state(&state).unwrap();
+    assert_eq!(window(&mut loaded), [1, 1]);
+    assert_eq!(loaded.save_state().unwrap(), state);
+
+    // Bank 1 saves what 0.2.0 saves for bank 257 too: the body with the low
+    // byte, as PyBoy saves it, and a version 3 section.
+    let mut low = fresh();
+    low.write(0x2000, 1);
+    assert_eq!(window(&mut low), [1, 0]);
+    let low = low.save_state().unwrap();
+    let at = machine.state_body(&state).unwrap().len();
+    assert_eq!(state[..at], low[..at]);
+    assert_eq!(low[at + 4..at + 13], [3, 0, 0, 2, 0, 11, 0, 0, 0]);
+    // Bank 257 adds bit 8 in a version 4 section, after the version 3 fields.
+    assert_eq!(SECTION_VERSION, 4);
+    let mut section = low[at..].to_vec();
+    section[4..6].copy_from_slice(&SECTION_VERSION.to_le_bytes());
+    section[6..9].copy_from_slice(&SECTION_SINCE[usize::from(SECTION_VERSION) - 1]);
+    section[9..13].copy_from_slice(&12u32.to_le_bytes());
+    section.push(1);
+    assert_eq!(state[at..], section);
+
+    // A state without bit 8, from 0.2.0 or PyBoy, loads bank 1 as before.
+    for old in [&low[..], &low[..at]] {
+        let mut loaded = fresh();
+        loaded.load_state(old).unwrap();
+        assert_eq!(window(&mut loaded), [1, 0]);
+    }
+
+    // High bits above bit 8, or bit 8 on a cartridge other than MBC5, are
+    // refused.
+    let refused = |machine: &mut Machine, state: &[u8]| {
+        let before = machine.save_state().unwrap();
+        let error = machine.load_state(state).unwrap_err();
+        assert!(error.contains("ROM bank"), "{error}");
+        assert_eq!(machine.save_state().unwrap(), before);
+    };
+    let mut wide = state.clone();
+    *wide.last_mut().unwrap() = 2;
+    refused(&mut fresh(), &wide);
+    let mut demo = Machine::new(DEMO.to_vec(), None, None, false, 48000).unwrap();
+    let mut other = demo.save_state().unwrap();
+    let at = demo.state_body(&other).unwrap().len();
+    other[at + 4..at + 13].copy_from_slice(&section[4..13]);
+    other.push(1);
+    refused(&mut demo, &other);
+}
+
+#[test]
+fn a_value_too_wide_for_its_state_field_is_refused_at_save() {
+    let mut machine = Machine::new(DEMO.to_vec(), None, None, false, 48000).unwrap();
+    machine.cpu.a = 0x100;
+    let error = machine.save_state().unwrap_err();
+    assert!(error.contains("too wide"), "{error}");
 }
 
 fn mbc3_rtc_demo() -> Vec<u8> {

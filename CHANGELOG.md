@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A save state of an MBC5 cartridge in ROM bank 256 to 511 loaded in bank
+  `bank - 256`, because format 15 holds 8 bits of the bank. The pyboy-rs
+  section version 4 holds bit 8. A save writes version 4 only for such a
+  bank, and version 3, the bytes 0.2.0 saves, for every other state, so
+  those still load in 0.2.0 and a recording from 0.2.0 replays to the same
+  checksums. 0.2.0 refuses a version 4 state. Older states, and states
+  from PyBoy, load as before. Execution checkpoints name the state format
+  `pyboy-format-15+pyboy-rs-4`, so 0.2.0 refuses checkpoints of this build.
+- A save state of an MBC1 cartridge loaded with the bank at 0x0000 to
+  0x3FFF that the loading machine last had, since format 15 has no field
+  for it. A load now rebuilds it from the banking mode and the high bank
+  register, as a write to either sets it.
+- A save refuses a value too wide for its field, which would load as
+  another value, where it wrote the low bytes.
+
 ## 0.2.0
 
 pyboy-rs now follows the Game Boy hardware where it and PyBoy differ. Up to

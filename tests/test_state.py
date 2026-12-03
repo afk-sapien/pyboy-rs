@@ -10,12 +10,15 @@ from test_machine import DEMO
 
 def body(native, state):
     """The format 15 body of a pyboy-rs state, after checking that the state
-    is that body and a whole pyboy-rs section of the current version."""
+    is that body and a whole pyboy-rs section. A save writes version 3, as
+    0.2.0 does, unless the state needs a field of the current version."""
     head = native.state_body(state)
     section = state[len(head):]
     assert state[:len(head)] == head
-    since = tuple(int(part) for part in STATE_SECTION_SINCE.split('.'))
-    assert section[:13] == b'PBRS' + struct.pack('<H3BI', STATE_SECTION_VERSION, *since, len(section) - 13)
+    version = struct.unpack_from('<H', section, 4)[0]
+    assert version in (3, STATE_SECTION_VERSION)
+    since = (0, 2, 0) if version == 3 else tuple(int(part) for part in STATE_SECTION_SINCE.split('.'))
+    assert section[:13] == b'PBRS' + struct.pack('<H3BI', version, *since, len(section) - 13)
     return head
 
 

@@ -1767,7 +1767,10 @@ mod tests {
         assert!(loaded.load_state(&state[..state.len() - 1]).is_err());
         assert!(loaded.mb.map == before);
 
-        // MBC1 restores its low ROM bank from the runtime record only.
+        // Format 15 has no field for the MBC1 low ROM bank. A state alone
+        // rebuilds it from the mode and the high bank register, and so does
+        // a state with its runtime record, on a machine that last held
+        // another low bank.
         let mut saved = machine(0x03, false);
         for (address, value) in [(0xff50, 1), (0x6000, 1), (0x4000, 1)] {
             saved.write(address, value);
@@ -1776,8 +1779,19 @@ mod tests {
         let state = saved.save_state().unwrap();
         let runtime = saved.save_execution_runtime().unwrap();
         let mut loaded = machine(0x03, false);
+        loaded.load_state(&state).unwrap();
+        assert!(loaded.mb.map == saved.mb.map);
+        check(&mut loaded);
+        let mut loaded = machine(0x03, false);
         loaded.load_execution(&state, &runtime, 7).unwrap();
         assert!(loaded.mb.map == saved.mb.map);
+        check(&mut loaded);
+        let mut mode_0 = machine(0x03, false);
+        mode_0.write(0xff50, 1);
+        let state = mode_0.save_state().unwrap();
+        loaded.load_state(&state).unwrap();
+        assert_eq!(loaded.mb.cartridge.rombank_selected_low, 0);
+        assert!(loaded.mb.map == mode_0.mb.map);
         check(&mut loaded);
     }
 

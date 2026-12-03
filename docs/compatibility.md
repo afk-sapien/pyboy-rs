@@ -235,6 +235,19 @@ first byte twice. A state with other bits set, with bit 0 and IME set, or
 with bit 1 and the CPU halted is refused. A version 1 or 2 section loads
 with both clear.
 
+Version 4 names 0.2.1. Its payload is the version 3 fields, then the ROM
+bank's bits above the 8 that format 15 holds (1 byte). Only MBC5 selects a
+bank above 255, so the byte is 0 or 1, and a 1 on any other cartridge is
+refused. The body keeps the bank's low 8 bits, as PyBoy saves them. A
+version 1 to 3 section, or none, loads the bank from those 8 bits.
+
+A save writes version 4 only when the ROM bank is above 255, and version 3
+otherwise. A state that needs no newer field is then the bytes 0.2.0 saves,
+so 0.2.0 loads it and a recording from 0.2.0 replays to the same checksums.
+0.2.0 refuses a version 4 state, as a build refuses any newer section.
+PyBoy 2.7.0 reads 8 bits of the bank, so it loads the state in bank
+`bank % 256`.
+
 A later field raises the version and adds to the payload. The format 15
 body does not change.
 
