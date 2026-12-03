@@ -37,6 +37,9 @@
   past line 143 indexed past the 144 line table. A load now refuses every
   LCD position that neither pyboy-rs nor PyBoy 2.7.0 writes, and an MBC5 RAM
   bank past the cartridge's RAM, which no write selects.
+- `tick(count)` kept running frames after a hook called `stop()`. As in
+  PyBoy 2.7.0, the frame the hook stopped in now ends, no later frame runs,
+  and `tick` returns False unless the stop came in the last frame asked for.
 
 ## 0.2.0
 

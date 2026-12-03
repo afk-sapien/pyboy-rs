@@ -300,7 +300,9 @@ class PyBoy(Execution):
         collected = None
         try:
             index = 0
-            while index < count:
+            # A hook may stop the emulator. As in PyBoy 2.7.0, the frame it
+            # stopped in ends and no later frame runs.
+            while index < count and not self.stopped:
                 recorded_events = list(self._events) if self._recording is not None else None
                 for event in self._events:
                     if event == 0:
@@ -347,12 +349,13 @@ class PyBoy(Execution):
         finally:
             self._in_tick = False
         if self.target_emulationspeed:
-            delay = count / (60 * self.target_emulationspeed) - (time.perf_counter() - start)
+            delay = index / (60 * self.target_emulationspeed) - (time.perf_counter() - start)
             if delay > 0:
                 time.sleep(delay)
         if _read_range is not None:
             return collected if collected is not None else self.memory.read_bytes(*_read_range)
-        return not self._quitting
+        # PyBoy returns False for each frame asked for after a stop.
+        return index == count and not self._quitting
 
     def _native_run(self, remaining, read_range):
         """How many of the next frames run in one native call, or 0 when the next
