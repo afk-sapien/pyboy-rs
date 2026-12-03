@@ -32,6 +32,11 @@
   picks a RAM bank by its low bits, as SameBoy and Gambatte do, so reads
   and writes reach the same bank. A state with a select of 8 to 12 and no
   clock loads with that bank.
+- A state could pass the load checks and then panic in its next frame.
+  LY up to 153 loaded with any next LCD mode, and a visible line that ended
+  past line 143 indexed past the 144 line table. A load now refuses every
+  LCD position that neither pyboy-rs nor PyBoy 2.7.0 writes, and an MBC5 RAM
+  bank past the cartridge's RAM, which no write selects.
 
 ## 0.2.0
 

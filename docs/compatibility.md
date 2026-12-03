@@ -80,7 +80,9 @@ selection. Deliberate differences:
 - Memory accesses are validated.
 - State loading is atomic, and malformed or unsupported states are rejected.
   Only format 15 is accepted, alone or followed by the pyboy-rs section, with
-  bounded counters and validated audio and LCD state.
+  bounded counters and validated audio and LCD state. A state is refused if
+  its LCD position (LCD on or off, a restart pending, STAT mode, next mode
+  and LY) or MBC5 RAM bank is one neither pyboy-rs nor PyBoy 2.7.0 writes.
 - `Sound.ndarray` exposes only valid stereo sample pairs. Upstream uses a byte
   count as a row count.
 - RTC register writes and the halt bit follow Pan Docs. See

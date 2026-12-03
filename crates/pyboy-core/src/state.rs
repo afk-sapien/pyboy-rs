@@ -842,9 +842,32 @@ impl Machine {
         let mb = &self.mb;
         let lcd = &mb.lcd;
         let sound = &mb.sound;
+        // The LCD positions pyboy-rs and PyBoy 2.7.0 write. With the LCD off
+        // or a restart pending, LY is 0 in mode 0, and PyBoy keeps any next
+        // mode. Any other position can end a line past the 144 visible ones.
+        let ly = lcd.ly;
+        let reached = if lcd.lcdc & 128 == 0 || lcd.reset {
+            lcd.stat & 3 == 0 && ly == 0 && lcd.next_stat_mode <= 3
+        } else {
+            match (lcd.stat & 3, lcd.next_stat_mode) {
+                (2, 3) | (3, 0) => ly <= 143,
+                (0, 2) => ly <= 142,
+                (0, 1) => ly == 143,
+                (0, 3) => ly == 0,
+                (1, 1) => (144..=153).contains(&ly),
+                _ => false,
+            }
+        };
+        if !reached {
+            return Err("Invalid LCD position");
+        }
+        // MBC5 selects bank value % banks, so a state never holds a bank past
+        // the RAM it keeps. The load maps the other controllers' banks.
+        let cart = &mb.cartridge;
+        if cart.controller == Controller::Mbc5 && cart.rambank_selected >= cart.ram_count {
+            return Err("Invalid cartridge RAM bank");
+        }
         if !(0..=CLOCK_CAP).contains(&self.cpu.cycles)
-            || lcd.ly > 153
-            || lcd.next_stat_mode > 3
             || lcd.vbank > 1
             || !(0..=FRAME_CYCLES * 2).contains(&lcd.clock)
             || !(0..=FRAME_CYCLES * 2).contains(&lcd.clock_target)

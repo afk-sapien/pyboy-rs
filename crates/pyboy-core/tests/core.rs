@@ -245,6 +245,70 @@ fn the_ei_delay_and_the_halt_bug_survive_a_state_and_conflicts_are_refused() {
     }
 }
 
+#[test]
+fn only_lcd_positions_the_lcd_can_reach_load() {
+    let mut machine = Machine::new(DEMO.to_vec(), None, None, false, 48000).unwrap();
+    for _ in 0..90 {
+        machine.begin_frame(false, false);
+        machine.run_frame().unwrap();
+    }
+    let lcdc = machine.mb.lcd.lcdc;
+    assert_ne!(lcdc & 128, 0);
+    // The positions pyboy-rs and PyBoy 2.7.0 write, as the LCD on or off, a
+    // restart pending, the STAT mode, the next mode and LY. With the LCD off
+    // or a restart pending, LY is 0 in mode 0, and PyBoy keeps any next mode.
+    let reached = |on: bool, reset: bool, mode: u8, next: u8, ly: u8| {
+        if !on || reset {
+            return mode == 0 && ly == 0;
+        }
+        match (mode, next) {
+            (2, 3) | (3, 0) => ly <= 143,
+            (0, 2) => ly <= 142,
+            (0, 1) => ly == 143,
+            (0, 3) => ly == 0,
+            (1, 1) => (144..=153).contains(&ly),
+            _ => false,
+        }
+    };
+    // The first case ends mode 0 on line 150 of a 144 line table.
+    let mut cases = vec![(true, false, 3, 0, 150)];
+    for on in [true, false] {
+        for reset in [false, true] {
+            for mode in 0..4 {
+                for next in 0..4 {
+                    for ly in [0, 1, 142, 143, 144, 152, 153, 154] {
+                        cases.push((on, reset, mode, next, ly));
+                    }
+                }
+            }
+        }
+    }
+    for (on, reset, mode, next, ly) in cases {
+        let lcd = &mut machine.mb.lcd;
+        lcd.lcdc = if on { lcdc } else { lcdc & 127 };
+        lcd.reset = reset;
+        lcd.stat = lcd.stat & !3 | mode;
+        lcd.next_stat_mode = next;
+        lcd.ly = ly;
+        let state = machine.save_state().unwrap();
+        let mut other = Machine::new(DEMO.to_vec(), None, None, false, 48000).unwrap();
+        let loaded = other.load_state(&state);
+        let case = (on, reset, mode, next, ly);
+        if reached(on, reset, mode, next, ly) {
+            loaded.unwrap_or_else(|error| panic!("{case:?}: {error}"));
+            other.begin_frame(false, false);
+            other.run_frame().unwrap();
+        } else if loaded.is_ok() {
+            other.begin_frame(false, false);
+            let _ = other.run_frame();
+            panic!("{case:?} loaded");
+        } else {
+            let error = loaded.unwrap_err();
+            assert!(error.contains("LCD position"), "{case:?}: {error}");
+        }
+    }
+}
+
 /// A cartridge of `banks` ROM banks with the header's type and RAM size
 /// codes. Each bank starts with its number, low byte first, so banks 1 and
 /// 257 differ in their second byte.
@@ -301,6 +365,21 @@ fn rom_and_ram_without_a_mapper_reads_its_ram_and_ignores_rom_writes() {
         assert_eq!([loaded.read(0xa000), loaded.read(0xbfff)], expected);
         assert_eq!(loaded.save_state().unwrap(), state);
     }
+}
+
+#[test]
+fn an_mbc5_ram_bank_past_the_cartridge_ram_is_refused() {
+    // MBC5 selects RAM bank value % banks, here 4, so no state holds a bank
+    // past the RAM a state keeps.
+    let rom = cart_rom(4, 0x1b, 3);
+    let fresh = || Machine::new(rom.clone(), None, None, false, 48000).unwrap();
+    let mut machine = fresh();
+    machine.write(0x4000, 6);
+    assert_eq!(machine.mb.cartridge.rambank_selected, 2);
+    machine.mb.cartridge.rambank_selected = 4;
+    let state = machine.save_state().unwrap();
+    let error = fresh().load_state(&state).unwrap_err();
+    assert!(error.contains("RAM bank"), "{error}");
 }
 
 #[test]
