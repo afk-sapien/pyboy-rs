@@ -40,6 +40,8 @@
 - `tick(count)` kept running frames after a hook called `stop()`. As in
   PyBoy 2.7.0, the frame the hook stopped in now ends, no later frame runs,
   and `tick` returns False unless the stop came in the last frame asked for.
+- The release workflow smoke-tests each wheel on Python 3.14 too, the
+  newest version the test workflow runs.
 
 ## 0.2.0
 

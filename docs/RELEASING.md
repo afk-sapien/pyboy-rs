@@ -8,8 +8,8 @@ Releases are built by `.github/workflows/wheels.yml`. Pushing a tag `vX.Y.Z`:
    release that `SECTION_SINCE` in `crates/pyboy-core/src/state.rs` names. A
    build below that would save states its own release notes say need a newer
    pyboy-rs.
-2. Builds the sdist and five wheels and smoke-tests each wheel on Python 3.11, 3.12
-   and 3.13 (import, version, a short run, `Machine.read_bank_bytes`, and a saved
+2. Builds the sdist and five wheels and smoke-tests each wheel on Python 3.11, 3.12,
+   3.13 and 3.14 (import, version, a short run, `Machine.read_bank_bytes`, and a saved
    state that carries the pyboy-rs section after its format 15 body); the sdist
    is built from source and tested too.
 3. Hashes the six files into `SHA256SUMS.txt`.
