@@ -1,5 +1,48 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A save state of an MBC5 cartridge in ROM bank 256 to 511 loaded in bank
+  `bank - 256`, because format 15 holds 8 bits of the bank. The pyboy-rs
+  section version 4 holds bit 8. A save writes version 4 only for such a
+  bank, and version 3, the bytes 0.2.0 saves, for every other state, so
+  those still load in 0.2.0 and a recording from 0.2.0 replays to the same
+  checksums. 0.2.0 refuses a version 4 state. Older states, and states
+  from PyBoy, load as before. Execution checkpoints name the state format
+  `pyboy-format-15+pyboy-rs-4`, so 0.2.0 refuses checkpoints of this build.
+- A save state of an MBC1 cartridge loaded with the bank at 0x0000 to
+  0x3FFF that the loading machine last had, since format 15 has no field
+  for it. A load now rebuilds it from the banking mode and the high bank
+  register, as a write to either sets it.
+- A save refuses a value too wide for its field, which would load as
+  another value, where it wrote the low bytes.
+- Cartridge types 0x08 and 0x09, ROM and RAM with no MBC, read 0xFF from
+  their RAM, which started disabled with no register to enable it, and a
+  write of an even value other than 0 to 0x2000 to 0x3FFF put bank 0 at
+  0x4000 to 0x7FFF. As Pan Docs describe these cartridges, the RAM now
+  always answers and ROM writes change nothing. Type 0x00, ROM only, no
+  longer switches its upper ROM either, and ignores writes to 0xA000 to
+  0xBFFF, which no read returned. A state with the old registers loads with
+  bank 1 at 0x4000 and the RAM as the cartridge wires it.
+- On MBC3 without a clock, a RAM select of 8 to 12 read RAM that no write
+  reached and no save kept, and on MBC30 a select of 4 to 7 read its bank
+  but dropped writes to it. Every select that is not a clock register now
+  picks a RAM bank by its low bits, as SameBoy and Gambatte do, so reads
+  and writes reach the same bank. A state with a select of 8 to 12 and no
+  clock loads with that bank.
+- A state could pass the load checks and then panic in its next frame.
+  LY up to 153 loaded with any next LCD mode, and a visible line that ended
+  past line 143 indexed past the 144 line table. A load now refuses every
+  LCD position that neither pyboy-rs nor PyBoy 2.7.0 writes, and an MBC5 RAM
+  bank past the cartridge's RAM, which no write selects.
+- `tick(count)` kept running frames after a hook called `stop()`. As in
+  PyBoy 2.7.0, the frame the hook stopped in now ends, no later frame runs,
+  and `tick` returns False unless the stop came in the last frame asked for.
+- The release workflow smoke-tests each wheel on Python 3.14 too, the
+  newest version the test workflow runs.
+
 ## 0.2.0
 
 pyboy-rs now follows the Game Boy hardware where it and PyBoy differ. Up to

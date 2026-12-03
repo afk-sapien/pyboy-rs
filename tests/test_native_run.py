@@ -6,7 +6,10 @@ takes for recordings and the last frame of a read, and against digests of
 pyboy-rs's own runs (tests/digests).
 """
 
+import io
+
 import pytest
+from pyboy import PyBoy as Reference
 from pyboy.utils import WindowEvent
 from pyboy_rs import PyBoy
 from pyboy_rs import pyboy as module
@@ -164,6 +167,24 @@ def test_runs_match_the_one_frame_path(monkeypatch):
     assert one[1] < 80
     assert ("late", 83) in one[0]
     assert runs == one
+
+
+@pytest.mark.parametrize("one_frame", [False, True])
+@pytest.mark.parametrize("count", [65, 100])
+def test_a_hook_that_stops_the_emulator_ends_tick(one_frame, count, monkeypatch):
+    # The hook stops the emulator in frame 64, the 65th frame. As in PyBoy
+    # 2.7.0, that frame ends, no later frame runs, and tick returns False
+    # unless the stop came in the last frame asked for.
+    if one_frame:
+        one_frame_path(monkeypatch)
+    with Reference(io.BytesIO(DEMO.read_bytes()), window="null") as ref, native() as emulator:
+        seen = []
+        for machine in (ref, emulator):
+            machine.set_emulation_speed(0)
+            machine.hook_register(0, HANDOVER, lambda machine: machine.stop(save=False), machine)
+            seen.append((machine.tick(count, False, False), machine.frame_count,
+                         machine.tick(5, False, False), machine.frame_count))
+        assert seen[1] == seen[0] == (count == 65, 65, False, 65)
 
 
 def test_runs_split_only_where_python_is_needed():

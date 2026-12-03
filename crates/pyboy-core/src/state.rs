@@ -1,7 +1,7 @@
 // PyBoy state format 15. Translation of the component save/load methods.
 // SPDX-License-Identifier: LGPL-3.0-only
 use crate::{
-    cartridge::{CLOCK_LIMIT, Controller, Rtc},
+    cartridge::{CLOCK_LIMIT, Cartridge, Controller, Rtc},
     cpu::Cpu,
     lcd::{ColorPalette, FRAME_CYCLES},
     mb::{Hdma, Machine, now},
@@ -40,16 +40,22 @@ pub const RUNTIME_FORMAT: u8 = 3;
 /// Version 3 adds 1 byte of CPU flags: bit 0 for an EI whose IME the next
 /// instruction sets, bit 1 for a HALT that took the halt bug.
 ///
+/// Version 4 adds the ROM bank's bits above the 8 that the format 15 body
+/// holds, 1 byte. Only MBC5 has one, bit 8, for banks 256 to 511.
+///
 /// A new field raises the version and goes after the fields before it. A
 /// load reads every version up to this one, and a state without the
 /// section, as PyBoy and pyboy-rs 0.1.9 and older save it, loads with every
-/// section field idle.
-pub const SECTION_VERSION: u16 = 3;
+/// section field idle. A save writes the oldest version from 3 on that
+/// holds its fields (`Machine::section_version`), so a state that needs no
+/// field newer than 0.2.0 has is the bytes 0.2.0 saves and loads there.
+pub const SECTION_VERSION: u16 = 4;
 
 /// The first pyboy-rs release that reads each section version, from version
 /// 1 on, never decreasing. The release workflow refuses to publish a version
 /// below the last (docs/RELEASING.md).
-pub const SECTION_SINCE: [[u8; 3]; SECTION_VERSION as usize] = [[0, 2, 0], [0, 2, 0], [0, 2, 0]];
+pub const SECTION_SINCE: [[u8; 3]; SECTION_VERSION as usize] =
+    [[0, 2, 0], [0, 2, 0], [0, 2, 0], [0, 2, 1]];
 
 const SECTION_MAGIC: [u8; 4] = *b"PBRS";
 const SECTION_HEADER: usize = 13;
@@ -143,6 +149,20 @@ fn cpu_codec(c: &mut Codec, cpu: &mut Cpu) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// The ROM bank's bits above the 8 the format 15 body holds, which only
+/// MBC5 has. The body's low byte is read first.
+fn rom_bank_codec(c: &mut Codec, cart: &mut Cartridge) -> Result<(), &'static str> {
+    let mut high = (cart.rombank_selected >> 8) as u8;
+    c.byte(&mut high)?;
+    if c.reading {
+        if high > 1 || (high != 0 && cart.controller != Controller::Mbc5) {
+            return Err("Invalid ROM bank in pyboy-rs section");
+        }
+        cart.rombank_selected |= usize::from(high) << 8;
+    }
+    Ok(())
+}
+
 pub struct Codec {
     pub data: Vec<u8>,
     pub reading: bool,
@@ -181,10 +201,15 @@ impl Codec {
         }
         Ok(())
     }
+    /// `value` in its low `width` bytes, little endian. A read fills the
+    /// bytes above with zeros, so a save refuses a value the width cannot
+    /// hold, which would load as another value.
     pub fn int(&mut self, value: &mut i64, width: usize) -> Result<(), &'static str> {
         let mut bytes = value.to_le_bytes();
         if self.reading {
             bytes.fill(0);
+        } else if width < 8 && !(0..1i64 << (8 * width)).contains(value) {
+            return Err("Value too wide for its save state field");
         }
         self.bytes(&mut bytes[..width])?;
         if self.reading {
@@ -263,12 +288,13 @@ impl Machine {
     pub fn save_state_at(&mut self, wall: f64) -> Result<Vec<u8>, &'static str> {
         let mut codec = Codec::writer();
         self.codec(&mut codec, wall)?;
+        let version = self.section_version();
         let mut payload = Codec::writer();
-        self.section_codec(&mut payload, SECTION_VERSION)?;
+        self.section_codec(&mut payload, version)?;
         let mut data = codec.data;
         data.extend_from_slice(&SECTION_MAGIC);
-        data.extend_from_slice(&SECTION_VERSION.to_le_bytes());
-        data.extend_from_slice(&SECTION_SINCE[usize::from(SECTION_VERSION) - 1]);
+        data.extend_from_slice(&version.to_le_bytes());
+        data.extend_from_slice(&SECTION_SINCE[usize::from(version) - 1]);
         data.extend_from_slice(&(payload.data.len() as u32).to_le_bytes());
         data.extend_from_slice(&payload.data);
         Ok(data)
@@ -292,9 +318,21 @@ impl Machine {
         Ok(body)
     }
 
+    /// The section version a save writes: 4 for an MBC5 ROM bank above 255,
+    /// and 3, the newest that 0.2.0 reads, otherwise. Every other state then
+    /// stays the bytes 0.2.0 saves, so it loads there, and a recording from
+    /// 0.2.0 replays to the same checksums.
+    pub fn section_version(&self) -> u16 {
+        if self.mb.cartridge.rombank_selected > 255 {
+            4
+        } else {
+            3
+        }
+    }
+
     /// The pyboy-rs section's payload in the layout of `version`. A save
-    /// writes the newest, and a load reads the version the section names.
-    /// Each version's fields follow those of the versions before it.
+    /// writes `section_version`, and a load reads the version the section
+    /// names. Each version's fields follow those of the versions before it.
     fn section_codec(&mut self, c: &mut Codec, version: u16) -> Result<(), &'static str> {
         debug_assert!((1..=SECTION_VERSION).contains(&version));
         // Version 1. The LCD mode a transfer last saw counts only while an
@@ -314,6 +352,9 @@ impl Machine {
         }
         if version >= 3 {
             cpu_codec(c, &mut self.cpu)?;
+        }
+        if version >= 4 {
+            rom_bank_codec(c, &mut self.mb.cartridge)?;
         }
         Ok(())
     }
@@ -718,7 +759,13 @@ impl Machine {
         c.int(&mut timer.cycles_to_interrupt, 8)?;
 
         let cart = &mut mb.cartridge;
-        c.size(&mut cart.rombank_selected, 1)?;
+        // The ROM bank's low 8 bits, as PyBoy saves them. MBC5 bit 8 is in
+        // the pyboy-rs section, which is read after this.
+        let mut rombank_low = cart.rombank_selected & 0xff;
+        c.size(&mut rombank_low, 1)?;
+        if c.reading {
+            cart.rombank_selected = rombank_low;
+        }
         c.size(&mut cart.rambank_selected, 1)?;
         c.boolean(&mut cart.rambank_enabled)?;
         c.byte(&mut cart.memorymodel)?;
@@ -746,6 +793,19 @@ impl Machine {
         if cart.controller == Controller::Mbc1 {
             c.byte(&mut cart.bank_select_register1)?;
             c.byte(&mut cart.bank_select_register2)?;
+            if c.reading {
+                // Format 15 has no field for the bank at 0x0000. It follows
+                // from the mode and the high bank register, as a write to
+                // either sets it.
+                cart.rombank_selected_low = if cart.memorymodel == 1 {
+                    (usize::from(cart.bank_select_register2) << 5) % cart.rom_count()
+                } else {
+                    0
+                };
+            }
+        }
+        if c.reading {
+            cart.fix_loaded_banks();
         }
         c.byte(&mut mb.interaction.directional)?;
         c.byte(&mut mb.interaction.standard)?;
@@ -782,9 +842,32 @@ impl Machine {
         let mb = &self.mb;
         let lcd = &mb.lcd;
         let sound = &mb.sound;
+        // The LCD positions pyboy-rs and PyBoy 2.7.0 write. With the LCD off
+        // or a restart pending, LY is 0 in mode 0, and PyBoy keeps any next
+        // mode. Any other position can end a line past the 144 visible ones.
+        let ly = lcd.ly;
+        let reached = if lcd.lcdc & 128 == 0 || lcd.reset {
+            lcd.stat & 3 == 0 && ly == 0 && lcd.next_stat_mode <= 3
+        } else {
+            match (lcd.stat & 3, lcd.next_stat_mode) {
+                (2, 3) | (3, 0) => ly <= 143,
+                (0, 2) => ly <= 142,
+                (0, 1) => ly == 143,
+                (0, 3) => ly == 0,
+                (1, 1) => (144..=153).contains(&ly),
+                _ => false,
+            }
+        };
+        if !reached {
+            return Err("Invalid LCD position");
+        }
+        // MBC5 selects bank value % banks, so a state never holds a bank past
+        // the RAM it keeps. The load maps the other controllers' banks.
+        let cart = &mb.cartridge;
+        if cart.controller == Controller::Mbc5 && cart.rambank_selected >= cart.ram_count {
+            return Err("Invalid cartridge RAM bank");
+        }
         if !(0..=CLOCK_CAP).contains(&self.cpu.cycles)
-            || lcd.ly > 153
-            || lcd.next_stat_mode > 3
             || lcd.vbank > 1
             || !(0..=FRAME_CYCLES * 2).contains(&lcd.clock)
             || !(0..=FRAME_CYCLES * 2).contains(&lcd.clock_target)
