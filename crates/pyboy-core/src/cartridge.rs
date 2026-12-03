@@ -634,15 +634,34 @@ impl Cartridge {
         matches!(carttype, 8 | 9)
     }
 
+    /// The MBC3 RAM bank a select of `value` maps. 8 to 12 select a clock
+    /// register on a cartridge with a clock. Any other value picks a RAM
+    /// bank by its low bits, so reads and writes use the same bank. Pan
+    /// Docs leave a select of 8 to 12 without a clock open, and SameBoy and
+    /// Gambatte both mask it to the RAM there. MBC30, with 64 KiB of RAM,
+    /// has 8 RAM banks.
+    fn mbc3_bank(&self, value: usize) -> usize {
+        if self.rtc.is_some() && (8..=12).contains(&value) {
+            value
+        } else {
+            value % self.ram_count
+        }
+    }
+
     /// Registers a state from PyBoy or pyboy-rs 0.2.0 and older can hold
     /// that this build's writes never set: on a cartridge without an MBC,
-    /// any bank but 1, or RAM that does not answer. Each becomes what the
-    /// cartridge holds now.
+    /// any bank but 1 or RAM that does not answer, and on MBC3 without a
+    /// clock, a RAM select of 8 to 12. Each becomes what the cartridge
+    /// holds now.
     pub fn fix_loaded_banks(&mut self) {
-        if self.controller == Controller::RomOnly {
-            self.rombank_selected = 1;
-            self.rambank_selected = 0;
-            self.rambank_enabled = Self::ram_always_on(self.carttype);
+        match self.controller {
+            Controller::RomOnly => {
+                self.rombank_selected = 1;
+                self.rambank_selected = 0;
+                self.rambank_enabled = Self::ram_always_on(self.carttype);
+            }
+            Controller::Mbc3 => self.rambank_selected = self.mbc3_bank(self.rambank_selected),
+            _ => {}
         }
     }
 
@@ -749,28 +768,23 @@ impl Cartridge {
                 0x2000..=0x3fff => {
                     self.rombank_selected = usize::from((value & 127).max(1)) % count
                 }
-                0x4000..=0x5fff => {
-                    self.rambank_selected = if (8..=12).contains(&value) {
-                        usize::from(value)
-                    } else {
-                        usize::from(value) % self.ram_count
-                    }
-                }
+                0x4000..=0x5fff => self.rambank_selected = self.mbc3_bank(usize::from(value)),
                 0x6000..=0x7fff => {
                     if let Some(rtc) = &mut self.rtc {
                         let now = rtc.clock(wall());
                         rtc.write_command(value, now);
                     }
                 }
-                0xa000..=0xbfff if self.rambank_enabled => {
-                    if self.rambank_selected <= 3 {
-                        self.ram[self.rambank_selected * 8192 + usize::from(address - 0xa000)] =
-                            value;
-                    } else if let Some(rtc) = &mut self.rtc {
+                0xa000..=0xbfff if self.rambank_enabled => match &mut self.rtc {
+                    Some(rtc) if (8..=12).contains(&self.rambank_selected) => {
                         let now = rtc.clock(wall());
                         rtc.set(self.rambank_selected as u8, value, now);
                     }
-                }
+                    _ => {
+                        self.ram[self.rambank_selected * 8192 + usize::from(address - 0xa000)] =
+                            value
+                    }
+                },
                 _ => {}
             },
             Controller::Mbc5 => match address {

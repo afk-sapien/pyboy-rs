@@ -26,6 +26,12 @@
   longer switches its upper ROM either, and ignores writes to 0xA000 to
   0xBFFF, which no read returned. A state with the old registers loads with
   bank 1 at 0x4000 and the RAM as the cartridge wires it.
+- On MBC3 without a clock, a RAM select of 8 to 12 read RAM that no write
+  reached and no save kept, and on MBC30 a select of 4 to 7 read its bank
+  but dropped writes to it. Every select that is not a clock register now
+  picks a RAM bank by its low bits, as SameBoy and Gambatte do, so reads
+  and writes reach the same bank. A state with a select of 8 to 12 and no
+  clock loads with that bank.
 
 ## 0.2.0
 

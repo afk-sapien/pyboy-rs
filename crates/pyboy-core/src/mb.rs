@@ -1074,7 +1074,7 @@ impl Motherboard {
             && matches!(cart.controller, Controller::Mbc3 | Controller::Mbc5);
         let writable = cart.rambank_enabled
             && match cart.controller {
-                Controller::Mbc3 => bank <= 3,
+                Controller::Mbc3 => !rtc_bank,
                 Controller::Mbc5 => true,
                 _ => false,
             };

@@ -364,6 +364,39 @@ fn an_mbc5_rom_bank_above_255_survives_a_state() {
 }
 
 #[test]
+fn mbc3_ram_banks_read_and_write_the_same_bytes() {
+    // (RAM size code, bank written, bank that shares its RAM). Without a
+    // clock, a select of 8 to 12 picks a RAM bank by its low bits, as in
+    // SameBoy and Gambatte. With 64 KiB of RAM (MBC30) banks 4 to 7 hold
+    // their own bytes.
+    let ends = |machine: &mut Machine| [machine.read(0xa000), machine.read(0xbfff)];
+    for (ram_code, bank, alias) in [(3, 9, 1), (3, 12, 0), (2, 10, 0), (5, 5, 5), (5, 12, 4)] {
+        let rom = cart_rom(4, 0x13, ram_code);
+        let fresh = || Machine::new(rom.clone(), None, None, false, 48000).unwrap();
+        let mut machine = fresh();
+        machine.write(0x0000, 0x0a);
+        machine.write(0x4000, bank);
+        machine.write(0xa000, 0x77);
+        machine.write(0xbfff, 0x88);
+        assert_eq!(ends(&mut machine), [0x77, 0x88], "{bank}");
+        machine.write(0x4000, alias);
+        assert_eq!(ends(&mut machine), [0x77, 0x88], "{bank}");
+        machine.write(0x4000, bank);
+
+        // A state from 0.2.0 or PyBoy can hold the select of 8 to 12. It
+        // loads as the bank that select picks now.
+        machine.mb.cartridge.rambank_selected = usize::from(bank);
+        let state = machine.save_state().unwrap();
+        let mut loaded = fresh();
+        loaded.load_state(&state).unwrap();
+        assert_eq!(ends(&mut loaded), [0x77, 0x88], "{bank}");
+        loaded.write(0xa000, 0x99);
+        loaded.write(0x4000, alias);
+        assert_eq!(loaded.read(0xa000), 0x99, "{bank}");
+    }
+}
+
+#[test]
 fn a_value_too_wide_for_its_state_field_is_refused_at_save() {
     let mut machine = Machine::new(DEMO.to_vec(), None, None, false, 48000).unwrap();
     machine.cpu.a = 0x100;
