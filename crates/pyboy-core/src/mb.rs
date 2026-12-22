@@ -169,6 +169,10 @@ pub struct Motherboard {
     /// tests to check that the skipping ran.
     #[cfg(feature = "instruction-cache-switch")]
     pub skipped_lcd_steps: u64,
+    /// How many turns of a countdown in high RAM ran without executing each
+    /// one, for tests to check when that happens.
+    #[cfg(feature = "instruction-cache-switch")]
+    pub skipped_countdown_turns: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -287,6 +291,8 @@ impl Machine {
                 lcd_flag_limit: i64::MIN,
                 #[cfg(feature = "instruction-cache-switch")]
                 skipped_lcd_steps: 0,
+                #[cfg(feature = "instruction-cache-switch")]
+                skipped_countdown_turns: 0,
             }
             .remapped(),
         })
@@ -492,10 +498,52 @@ impl Motherboard {
     }
 
     /// Fetch, decode and execute one instruction the decoded ROM does not
-    /// hold, out of line so the decoded loop stays small.
+    /// hold, or some turns of a countdown in high RAM, out of line so the
+    /// decoded loop stays small.
     #[inline(never)]
-    fn execute_fetched(&mut self, cpu: &mut Cpu) {
-        cpu.fetch_and_execute(self);
+    fn execute_fetched(&mut self, cpu: &mut Cpu, target: i64) {
+        if !self.skip_countdown(cpu, target) {
+            cpu.fetch_and_execute(self);
+        }
+    }
+
+    /// Take the turns of `dec a` and `jr nz` back to it that end by `target`
+    /// and jump, all at once. Code in high RAM waits this way for an OAM
+    /// transfer, since the CPU can reach nothing else during one.
+    ///
+    /// A turn takes 16 cycles and changes only A, F and the cycle count.
+    /// Interrupts and devices act only between slices, and every skipped
+    /// instruction starts and ends inside this one. The last turn, which does
+    /// not jump, and a turn the slice cuts are left to run one instruction at
+    /// a time. The bytes are read on each call, so code written over the loop
+    /// and a breakpoint on any of its bytes run as they would without this.
+    /// `Bus::run` entered with `bail` set stops after one instruction, so
+    /// nothing is skipped then.
+    #[inline(always)]
+    fn skip_countdown(&mut self, cpu: &mut Cpu, target: i64) -> bool {
+        // High RAM ends at 0xfffe, and the loop is three bytes long.
+        if !(0xff80..=0xfffc).contains(&cpu.pc) || self.singlestep || cpu.bail {
+            return false;
+        }
+        let pc = cpu.pc as usize;
+        if self.ram[pc..pc + 3] != [0x3d, 0x20, 0xfd] {
+            return false;
+        }
+        // A counts down to 1 here, from 256 when it starts at 0.
+        let turns = ((cpu.a - 1) & 0xff).min((target - cpu.cycles) / 16);
+        if turns <= 0 {
+            return false;
+        }
+        cpu.a = (cpu.a - turns) & 0xff;
+        // The flags of the last `dec a`: C as it was, N set, Z clear since A
+        // is not 0, and H set when the low four bits borrowed.
+        cpu.f = (cpu.f & 0x10) | 0x40 | (i64::from(cpu.a & 0xf == 0xf) << 5);
+        cpu.cycles += turns * 16;
+        #[cfg(feature = "instruction-cache-switch")]
+        {
+            self.skipped_countdown_turns += turns as u64;
+        }
+        true
     }
 
     fn wram_index(&self, address: u16) -> usize {
@@ -855,7 +903,8 @@ impl Bus for Motherboard {
         ]
     }
     /// The loop of `run_fetched`, taking each instruction that `fetch` would
-    /// read straight from ROM from the decoded ROM instead.
+    /// read straight from ROM from the decoded ROM instead, and the turns of
+    /// a countdown in high RAM at once (see `skip_countdown`).
     ///
     /// The ROM bytes do not change during a slice: only the `override_rom`
     /// methods and the Python ROM writes change them, and none runs from an
@@ -887,7 +936,7 @@ impl Bus for Motherboard {
                     );
                     opcodes::execute(cpu, self, opcode, i64::from(value));
                 }
-                None => self.execute_fetched(cpu),
+                None => self.execute_fetched(cpu, target),
             }
             if cpu.bail {
                 break;

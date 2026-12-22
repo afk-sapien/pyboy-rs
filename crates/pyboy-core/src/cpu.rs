@@ -75,10 +75,10 @@ pub struct Cpu {
     pub halt_bug: bool,
     /// The cycle count the slice `tick` runs ends at.
     pub slice_end: i64,
-    /// When set, every interrupt taken as (cycles, program counter, flag),
+    /// When set, every interrupt taken as (cycles, program counter, flag, A),
     /// for tests to check that interrupts land on the same instruction.
     #[cfg(feature = "instruction-cache-switch")]
-    pub interrupt_log: Option<Vec<(i64, i64, i64)>>,
+    pub interrupt_log: Option<Vec<(i64, i64, i64, i64)>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -99,7 +99,7 @@ impl Cpu {
     pub fn handle_interrupt<B: Bus>(&mut self, bus: &mut B, pending: i64) {
         #[cfg(feature = "instruction-cache-switch")]
         if let Some(log) = &mut self.interrupt_log {
-            log.push((self.cycles, self.pc, 1 << pending.trailing_zeros()));
+            log.push((self.cycles, self.pc, 1 << pending.trailing_zeros(), self.a));
         }
         let pc = self.pc;
         bus.write((self.sp - 1) as u16, (pc >> 8) as u8, self);

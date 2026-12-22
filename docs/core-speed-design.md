@@ -827,6 +827,51 @@ Each of these needs its own measurement and proof before it is built.
    Without it every Red cell reads one or two pages more, up to 6,476 kB.
    The raw rounds are in `data/profiles/2026-11-20-hdma-busy/`, which is not
    in the repository.
+10. The countdown that waits for an OAM transfer, `dec a` and `jr nz` back to
+    it in high RAM. Built. The CPU can reach only high RAM during an OAM
+    transfer, so this wait is standard on the Game Boy. `skip_countdown` takes
+    at once the turns that end inside the slice and jump. A turn is 16 cycles
+    and changes only A, F and the cycle count, and interrupts and devices act
+    only between slices, so nothing can see the turns it skips. The last turn
+    runs one instruction at a time, and so does a turn the slice cuts. The
+    code matches two instructions in three bytes, not a game or an address.
+    It reads the loop's bytes on every call, so a breakpoint on any of them
+    turns it off, and it is off under single step. A breakpoint elsewhere
+    leaves it on, since no skipped instruction can reach one.
+
+    Of 4,629 public test ROM files, 22 run the loop within 600 frames. In
+    `strikethrough.gb` it takes 1.6% of all cycles, and in the others at most
+    0.03%. The default release build runs `strikethrough.gb`
+    3.9% faster at best and 5.0% at the median of 15 rounds (A/A -0.4% and
+    +0.1%).
+
+    Percent speed change against main at 3da3048, PGO build, best then median
+    of 11 rounds. `Rebuild` is main built again from a newly recorded profile.
+
+    | Harness cell | Picture off | A/A | Rebuild | Every frame | A/A | Rebuild |
+    | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+    | Red idle | +2.7, +3.6 | +0.2, -0.9 | -1.0, 0.0 | +1.3, +1.3 | -0.6, 0.0 | -0.3, +0.8 |
+    | Red input | +4.4, +4.0 | -0.9, -0.1 | -0.7, -0.5 | +2.1, +1.7 | +0.1, +0.6 | +0.4, +0.4 |
+    | Yellow idle | +3.6, +3.6 | -0.1, -0.1 | +0.6, +0.3 | +1.8, +1.8 | -0.4, -0.1 | -0.6, -0.2 |
+    | Yellow input | +2.5, +3.2 | -0.1, +0.1 | +0.2, 0.0 | +1.9, +2.2 | -0.4, +0.5 | +0.3, +0.3 |
+    | Gold idle | +1.5, +0.9 | -0.2, -0.9 | -0.1, -0.7 | +2.7, +3.1 | -0.2, +0.1 | -0.5, +0.1 |
+    | Gold input | +1.8, +2.0 | -0.5, -0.4 | -0.5, 0.0 | +2.3, +1.7 | +0.7, -0.4 | +0.7, -0.6 |
+    | Silver idle | +0.8, -0.5 | 0.0, +0.2 | -0.2, -0.5 | +0.3, +0.4 | -0.5, -0.5 | -0.4, -0.2 |
+    | Silver input | +2.7, +3.0 | -0.6, 0.0 | -0.5, -0.5 | +2.6, +2.6 | +0.2, -0.2 | -0.3, +0.3 |
+    | Crystal idle | +3.1, +1.9 | +0.9, -0.5 | -0.7, -0.1 | +1.5, +2.0 | +0.3, -0.1 | -0.8, -0.2 |
+    | Crystal input | +1.7, +3.4 | -0.2, +0.3 | -0.4, +0.1 | +1.0, +1.4 | -1.7, -0.2 | -0.3, +0.6 |
+
+    The Silver idle save sits where the game seldom starts an OAM transfer, so
+    it gains nothing. Instruction counts rise in no cell. They fall 0.85% to
+    3.66% in Red, Yellow, Gold and Crystal, and by 0.01% or less in Silver.
+
+    The lockstep tests run a ROM that takes interrupts on every turn of the
+    loop, at both speeds, and stop at breakpoints on and around it. On five
+    commercial saves, 2,000 frames each with and without input, with the
+    picture on every, every 7th and no frame, and with a breakpoint on the
+    loop, on the VBlank vector and none, the registers, cycle counts,
+    interrupt logs, save states, sound and pictures match plain fetching
+    after each frame.
 
 ## Open items
 
