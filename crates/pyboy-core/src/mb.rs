@@ -517,10 +517,12 @@ impl Motherboard {
     /// not jump, and a turn the slice cuts are left to run one instruction at
     /// a time. The bytes are read on each call, so code written over the loop
     /// and a breakpoint on any of its bytes run as they would without this.
+    /// `Bus::run` entered with `bail` set stops after one instruction, so
+    /// nothing is skipped then.
     #[inline(always)]
     fn skip_countdown(&mut self, cpu: &mut Cpu, target: i64) -> bool {
         // High RAM ends at 0xfffe, and the loop is three bytes long.
-        if !(0xff80..=0xfffc).contains(&cpu.pc) || self.singlestep {
+        if !(0xff80..=0xfffc).contains(&cpu.pc) || self.singlestep || cpu.bail {
             return false;
         }
         let pc = cpu.pc as usize;

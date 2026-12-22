@@ -1186,7 +1186,8 @@ fn a_countdown_in_high_ram_runs_as_fetching_does() {
         }
         for a in 0..=255i64 {
             let whole = if a == 0 { 256 * 16 } else { a * 16 };
-            let near = whole - 40..whole;
+            // The first `jr` of a start there takes 12 cycles more.
+            let near = whole - 40..whole + 12;
             for length in (1..=68).chain([whole / 2]).chain(near) {
                 // F with C set and clear, and a start at the `jr`.
                 for (f, skew) in [(0x10, 0), (0xe0, 0), (0x00, 1)] {
@@ -1199,10 +1200,14 @@ fn a_countdown_in_high_ram_runs_as_fetching_does() {
                         cpu.f = f;
                         cpu.pc = i64::from(start) + skew;
                         cpu.cycles = 1000;
-                        // Past the loop is IE at 0xffff, so stop there.
-                        let left = whole - skew * 4;
-                        cpu.tick(&mut machine.mb, length.clamp(1, left - 4))
-                            .unwrap();
+                        // The last `jr` does not jump and takes 4 cycles
+                        // less. Past it is IE at 0xffff, so stop there.
+                        let left = whole + skew * 12 - 4;
+                        cpu.tick(&mut machine.mb, length.min(left)).unwrap();
+                        if length >= left {
+                            let end = i64::from(start) + 3;
+                            assert_eq!((cpu.a, cpu.pc, cpu.cycles), (0, end, 1000 + left));
+                        }
                         ends.push((cpu.a, cpu.f, cpu.pc, cpu.cycles, cpu.bail));
                     }
                     assert_eq!(
@@ -1215,6 +1220,32 @@ fn a_countdown_in_high_ram_runs_as_fetching_does() {
     }
     assert!(cached.mb.skipped_countdown_turns > 100_000);
     assert_eq!(fetched.mb.skipped_countdown_turns, 0);
+}
+
+/// `Cpu::tick` clears `bail` before it runs a slice, but `Bus::run` can be
+/// called with it set, and then stops after one instruction.
+#[test]
+#[cfg(feature = "instruction-cache-switch")]
+fn a_countdown_entered_with_bail_set_runs_one_instruction() {
+    let mut cached = new_machine(false, false, 48000);
+    run_frames(&mut cached, 120);
+    let mut fetched = fetching_copy(&cached);
+    for machine in [&mut cached, &mut fetched] {
+        for (address, byte) in (0xff80..).zip(COUNTDOWN) {
+            machine.write(address, byte);
+        }
+        machine.mb.skipped_countdown_turns = 0;
+        let cpu = &mut machine.cpu;
+        cpu.halted = false;
+        cpu.a = 3;
+        cpu.f = 0;
+        cpu.pc = 0xff80;
+        cpu.cycles = 0;
+        cpu.bail = true;
+        pyboy_core::cpu::Bus::run(&mut machine.mb, cpu, 32).unwrap();
+        assert_eq!((cpu.a, cpu.pc, cpu.cycles, cpu.bail), (2, 0xff81, 4, true));
+        assert_eq!(machine.mb.skipped_countdown_turns, 0);
+    }
 }
 
 /// Another byte in the loop, as code written over it or a breakpoint puts
@@ -1259,9 +1290,11 @@ fn only_an_unbroken_countdown_is_skipped() {
 /// A 32 KiB cartridge that starts an OAM transfer from high RAM and waits
 /// for it with a countdown, over and over with another count each time, 0
 /// for 256 turns among them. VBlank, STAT at each HBlank and a timer that
-/// overflows every 208 cycles interrupt it, which is no multiple of a turn,
-/// so interrupts land all over the countdown. Every handler counts in work
-/// RAM.
+/// overflows every 208 cycles interrupt it. Every timer period is a multiple
+/// of the 16 cycles of a turn, so the timer alone would keep hitting the same
+/// part of a turn. The code around the countdown, the handlers and a line of
+/// 456 cycles are no multiples of 16, and they move the countdown against the
+/// interrupts, which so land all over it. Every handler counts in work RAM.
 #[cfg(feature = "instruction-cache-switch")]
 fn oam_wait_rom(cgb: bool) -> Vec<u8> {
     let mut rom = vec![0u8; 0x8000];
@@ -1295,9 +1328,9 @@ fn oam_wait_rom(cgb: bool) -> Vec<u8> {
         0x3e, 0x07,       // ld a, 7
         0xe0, 0xff,       // ldh (IE), a
         0xfb,             // ei
-        0x0c,             // inc c             0x0171
-        0xcd, 0x80, 0xff, // call 0xff80
-        0x18, 0xfa,       // jr 0x0171
+        0x0c,             // inc c             0x0172
+        0xcd, 0x80, 0xff, // call 0xff80       0x0173
+        0x18, 0xfa,       // jr 0x0172
     ]);
     #[rustfmt::skip]
     put(0x180, &[
@@ -1328,10 +1361,10 @@ fn oam_wait_rom(cgb: bool) -> Vec<u8> {
 
 /// Run whole frames of `oam_wait_rom` on both machines and compare
 /// everything they give, then whether each interrupt came at the same cycle
-/// and the same instruction. Returns how many interrupts came inside the
-/// countdown.
+/// and the same instruction with the same A. Returns the program counter
+/// and A of each interrupt that came inside the countdown.
 #[cfg(feature = "instruction-cache-switch")]
-fn assert_same_waits(cached: &mut Machine, fetched: &mut Machine, frame: usize) -> usize {
+fn assert_same_waits(cached: &mut Machine, fetched: &mut Machine, frame: usize) -> Vec<(i64, i64)> {
     assert_eq!(
         cached.cpu.interrupt_log, fetched.cpu.interrupt_log,
         "frame {frame}"
@@ -1346,8 +1379,9 @@ fn assert_same_waits(cached: &mut Machine, fetched: &mut Machine, frame: usize) 
     fetched.cpu.interrupt_log = Some(Vec::new());
     let log = cached.cpu.interrupt_log.replace(Vec::new()).unwrap();
     log.iter()
-        .filter(|(_, pc, _)| (0xff85..=0xff86).contains(pc))
-        .count()
+        .filter(|(_, pc, _, _)| (0xff85..=0xff86).contains(pc))
+        .map(|&(_, pc, _, a)| (pc, a))
+        .collect()
 }
 
 #[test]
@@ -1371,7 +1405,8 @@ fn interrupts_land_on_the_same_turn_of_a_countdown() {
             cached.cpu.interrupt_log = Some(Vec::new());
             cached.mb.skipped_countdown_turns = 0;
             let mut fetched = fetching_copy(&cached);
-            let mut inside = 0;
+            // Interrupts before the `dec a` and before the `jr`, by A there.
+            let mut inside = [[0usize; 256]; 2];
             for frame in 0..300 {
                 for machine in [&mut cached, &mut fetched] {
                     if frame % 30 == 0 {
@@ -1380,9 +1415,22 @@ fn interrupts_land_on_the_same_turn_of_a_countdown() {
                     machine.begin_frame(frame % 3 == 0, true);
                     assert!(machine.run_frame().unwrap());
                 }
-                inside += assert_same_waits(&mut cached, &mut fetched, frame);
+                for (pc, a) in assert_same_waits(&mut cached, &mut fetched, frame) {
+                    inside[(pc - 0xff85) as usize][a as usize] += 1;
+                }
             }
-            assert!(inside > 10_000, "cgb {cgb}, {inside} inside");
+            let taken: usize = inside.iter().flatten().sum();
+            assert!(taken > 10_000, "cgb {cgb}, {taken} inside");
+            assert!(inside.iter().all(|at| at.iter().sum::<usize>() > 1000));
+            // A turn is told by the A it starts with, one more than A at its
+            // `jr`, and 0 in the first of 256 turns.
+            let missed: Vec<_> = (0..256)
+                .filter(|&a| inside[0][a] + inside[1][(a + 255) % 256] == 0)
+                .collect();
+            assert!(
+                missed.is_empty(),
+                "cgb {cgb}, double speed {double_speed}, no interrupt in turns {missed:?}"
+            );
             assert!(
                 cached.mb.skipped_countdown_turns > 50_000,
                 "cgb {cgb}, {} skipped",
@@ -1394,14 +1442,16 @@ fn interrupts_land_on_the_same_turn_of_a_countdown() {
 }
 
 /// Breakpoints on the call of the wait and in the timer handler that
-/// interrupts it, and one on each byte of the countdown itself.
+/// interrupts it, and on both instructions of the countdown itself. Its
+/// third byte is an operand, which `only_an_unbroken_countdown_is_skipped`
+/// changes.
 #[test]
 #[cfg(feature = "instruction-cache-switch")]
 fn breakpoints_around_a_countdown_stop_as_fetching_does() {
     let mut start = Machine::new(oam_wait_rom(false), None, None, true, EXACT_RATE).unwrap();
     run_frames(&mut start, 120);
     start.cpu.interrupt_log = Some(Vec::new());
-    for address in [0x0172u16, 0x0220, 0xff85, 0xff86] {
+    for address in [0x0173u16, 0x0220, 0xff85, 0xff86] {
         let mut cached = start.clone();
         let mut fetched = fetching_copy(&start);
         let original = cached.read(address);
@@ -1672,7 +1722,7 @@ fn skipped_lcd_mode_changes_run_as_every_slice_end() {
                 assert!(cached.mb.lcd.framebuffer == fetched.mb.lcd.framebuffer);
             }
             for machine in [&mut cached, &mut fetched] {
-                for (_, _, flag) in machine.cpu.interrupt_log.replace(Vec::new()).unwrap() {
+                for (_, _, flag, _) in machine.cpu.interrupt_log.replace(Vec::new()).unwrap() {
                     interrupts[flag.trailing_zeros() as usize] += 1;
                 }
             }

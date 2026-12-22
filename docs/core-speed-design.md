@@ -834,10 +834,10 @@ Each of these needs its own measurement and proof before it is built.
     and changes only A, F and the cycle count, and interrupts and devices act
     only between slices, so nothing can see the turns it skips. The last turn
     runs one instruction at a time, and so does a turn the slice cuts. The
-    code matches three instructions, not a game or an address. It reads the
-    loop's bytes on every call, so a breakpoint on any of them turns it off,
-    and it is off under single step. A breakpoint elsewhere leaves it on,
-    since no skipped instruction can reach one.
+    code matches two instructions in three bytes, not a game or an address.
+    It reads the loop's bytes on every call, so a breakpoint on any of them
+    turns it off, and it is off under single step. A breakpoint elsewhere
+    leaves it on, since no skipped instruction can reach one.
 
     Of 4,629 public test ROM files, 22 run the loop within 600 frames. In
     `strikethrough.gb` it takes 1.6% of all cycles, and in the others at most
