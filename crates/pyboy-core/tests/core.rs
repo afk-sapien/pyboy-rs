@@ -1097,6 +1097,32 @@ fn a_rom_patch_reaches_code_the_cache_already_decoded() {
     }
 }
 
+/// Run the instruction under a breakpoint that stopped `machine`, as the
+/// Python hooks do. `set` puts the byte back when given true and the
+/// breakpoint when given false.
+#[cfg(feature = "instruction-cache-switch")]
+fn step_over(machine: &mut Machine, set: impl Fn(&mut Machine, bool)) {
+    set(machine, true);
+    // As the Python step_instruction and clear_breakpoint do.
+    machine.mb.singlestep = false;
+    machine.cpu.bail = false;
+    machine.cpu.tick(&mut machine.mb, 4).unwrap();
+    let cycles = machine.cpu.cycles;
+    machine.mb.sound.tick(cycles);
+    if machine.mb.serial.tick(cycles) {
+        machine.cpu.set_interruptflag(8);
+    }
+    if machine.mb.timer.tick(cycles) {
+        machine.cpu.set_interruptflag(4);
+    }
+    let flags = machine.mb.lcd.tick(cycles);
+    machine.cpu.set_interruptflag(flags);
+    machine.mb.singlestep = false;
+    machine.mb.singlestep_latch = false;
+    machine.cpu.bail = false;
+    set(machine, false);
+}
+
 #[test]
 #[cfg(feature = "instruction-cache-switch")]
 fn a_breakpoint_on_running_code_runs_as_fetching_does() {
@@ -1122,25 +1148,10 @@ fn a_breakpoint_on_running_code_runs_as_fetching_does() {
             machine.begin_frame(frame % 4 == 0, false);
             while !machine.run_frame().unwrap() {
                 assert_eq!(machine.cpu.pc as usize, pc, "frame {frame}");
-                machine.mb.override_rom(0, address, original).unwrap();
-                // As the Python step_instruction and clear_breakpoint do.
-                machine.mb.singlestep = false;
-                machine.cpu.bail = false;
-                machine.cpu.tick(&mut machine.mb, 4).unwrap();
-                let cycles = machine.cpu.cycles;
-                machine.mb.sound.tick(cycles);
-                if machine.mb.serial.tick(cycles) {
-                    machine.cpu.set_interruptflag(8);
-                }
-                if machine.mb.timer.tick(cycles) {
-                    machine.cpu.set_interruptflag(4);
-                }
-                let flags = machine.mb.lcd.tick(cycles);
-                machine.cpu.set_interruptflag(flags);
-                machine.mb.singlestep = false;
-                machine.mb.singlestep_latch = false;
-                machine.cpu.bail = false;
-                machine.mb.override_rom(0, address, 0xdb).unwrap();
+                step_over(machine, |machine, stopped| {
+                    let byte = if stopped { original } else { 0xdb };
+                    machine.mb.override_rom(0, address, byte).unwrap();
+                });
                 stops[index] += 1;
             }
         }
@@ -1152,6 +1163,275 @@ fn a_breakpoint_on_running_code_runs_as_fetching_does() {
         );
     }
     assert!(stops[0] >= 60, "the breakpoint stopped {} times", stops[0]);
+}
+
+/// `dec a` and `jr nz` back to it.
+#[cfg(feature = "instruction-cache-switch")]
+const COUNTDOWN: [u8; 3] = [0x3d, 0x20, 0xfd];
+
+/// Every start value of A, with slices that end at every instruction near
+/// the start of the countdown and near its end, and in the middle of it.
+#[test]
+#[cfg(feature = "instruction-cache-switch")]
+fn a_countdown_in_high_ram_runs_as_fetching_does() {
+    let mut cached = new_machine(false, false, 48000);
+    run_frames(&mut cached, 120);
+    let mut fetched = fetching_copy(&cached);
+    // The first and last place in high RAM it fits.
+    for start in [0xff80u16, 0xfffc] {
+        for machine in [&mut cached, &mut fetched] {
+            for (address, byte) in (start..=0xffff).zip(COUNTDOWN) {
+                machine.write(address, byte);
+            }
+        }
+        for a in 0..=255i64 {
+            let whole = if a == 0 { 256 * 16 } else { a * 16 };
+            let near = whole - 40..whole;
+            for length in (1..=68).chain([whole / 2]).chain(near) {
+                // F with C set and clear, and a start at the `jr`.
+                for (f, skew) in [(0x10, 0), (0xe0, 0), (0x00, 1)] {
+                    let mut ends = Vec::new();
+                    for machine in [&mut cached, &mut fetched] {
+                        let cpu = &mut machine.cpu;
+                        cpu.interrupt_master_enable = false;
+                        cpu.halted = false;
+                        cpu.a = a;
+                        cpu.f = f;
+                        cpu.pc = i64::from(start) + skew;
+                        cpu.cycles = 1000;
+                        // Past the loop is IE at 0xffff, so stop there.
+                        let left = whole - skew * 4;
+                        cpu.tick(&mut machine.mb, length.clamp(1, left - 4))
+                            .unwrap();
+                        ends.push((cpu.a, cpu.f, cpu.pc, cpu.cycles, cpu.bail));
+                    }
+                    assert_eq!(
+                        ends[0], ends[1],
+                        "start {start:#x}, a {a}, f {f:#x}, skew {skew}, length {length}"
+                    );
+                }
+            }
+        }
+    }
+    assert!(cached.mb.skipped_countdown_turns > 100_000);
+    assert_eq!(fetched.mb.skipped_countdown_turns, 0);
+}
+
+/// Another byte in the loop, as code written over it or a breakpoint puts
+/// there, and single steps leave every instruction to run on its own.
+#[test]
+#[cfg(feature = "instruction-cache-switch")]
+fn only_an_unbroken_countdown_is_skipped() {
+    let mut machine = new_machine(false, false, 48000);
+    run_frames(&mut machine, 120);
+    machine.cpu.interrupt_master_enable = false;
+    let mut turns = |bytes: [u8; 3], singlestep: bool| {
+        for (address, byte) in (0xff80..).zip(bytes) {
+            machine.write(address, byte);
+        }
+        machine.cpu.halted = false;
+        machine.cpu.a = 200;
+        machine.cpu.pc = 0xff80;
+        machine.mb.singlestep = singlestep;
+        machine.mb.skipped_countdown_turns = 0;
+        machine.cpu.tick(&mut machine.mb, 160).unwrap();
+        machine.mb.singlestep = false;
+        machine.mb.skipped_countdown_turns
+    };
+    assert_eq!(turns(COUNTDOWN, false), 10);
+    assert_eq!(turns(COUNTDOWN, true), 0);
+    for (index, byte) in [
+        (0, 0xdb), // a breakpoint on each byte
+        (1, 0xdb),
+        (2, 0xdb),
+        (0, 0x05), // dec b
+        (0, 0x3c), // inc a
+        (1, 0x28), // jr z
+        (1, 0x18), // jr
+        (2, 0xfe), // back to the jr itself
+    ] {
+        let mut bytes = COUNTDOWN;
+        bytes[index] = byte;
+        assert_eq!(turns(bytes, false), 0, "{bytes:02x?}");
+    }
+}
+
+/// A 32 KiB cartridge that starts an OAM transfer from high RAM and waits
+/// for it with a countdown, over and over with another count each time, 0
+/// for 256 turns among them. VBlank, STAT at each HBlank and a timer that
+/// overflows every 208 cycles interrupt it, which is no multiple of a turn,
+/// so interrupts land all over the countdown. Every handler counts in work
+/// RAM.
+#[cfg(feature = "instruction-cache-switch")]
+fn oam_wait_rom(cgb: bool) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x8000];
+    let mut put = |at: usize, code: &[u8]| rom[at..at + code.len()].copy_from_slice(code);
+    // The logo and title of the demo, so any boot ROM accepts the header.
+    put(0x100, &DEMO[0x100..0x150]);
+    put(0x100, &[0x00, 0xc3, 0x50, 0x01]); // nop; jp 0x0150
+    put(0x143, &[if cgb { 0x80 } else { 0x00 }]);
+    put(0x147, &[0x00, 0x00, 0x00]); // ROM only, 32 KiB, no RAM
+    put(0x40, &[0xc3, 0x00, 0x02]); // VBlank: jp 0x0200
+    put(0x48, &[0xc3, 0x10, 0x02]); // STAT: jp 0x0210
+    put(0x50, &[0xc3, 0x20, 0x02]); // timer: jp 0x0220
+    #[rustfmt::skip]
+    put(0x150, &[
+        0xf3,             // di
+        0x31, 0xf0, 0xdf, // ld sp, 0xdff0
+        0x21, 0x80, 0x01, // ld hl, 0x0180
+        0x0e, 0x80,       // ld c, 0x80
+        0x06, 0x09,       // ld b, 9
+        0x2a,             // ld a, (hl+)       0x015b, copy to high RAM
+        0xe2,             // ldh (c), a
+        0x0c,             // inc c
+        0x05,             // dec b
+        0x20, 0xfa,       // jr nz, 0x015b
+        0x3e, 0xf3,       // ld a, 0xf3
+        0xe0, 0x06,       // ldh (TMA), a
+        0x3e, 0x05,       // ld a, 5
+        0xe0, 0x07,       // ldh (TAC), a      13 ticks of 16 cycles
+        0x3e, 0x08,       // ld a, 8
+        0xe0, 0x41,       // ldh (STAT), a
+        0x3e, 0x07,       // ld a, 7
+        0xe0, 0xff,       // ldh (IE), a
+        0xfb,             // ei
+        0x0c,             // inc c             0x0171
+        0xcd, 0x80, 0xff, // call 0xff80
+        0x18, 0xfa,       // jr 0x0171
+    ]);
+    #[rustfmt::skip]
+    put(0x180, &[
+        0x3e, 0xc1,       // ld a, 0xc1
+        0xe0, 0x46,       // ldh (DMA), a
+        0x79,             // ld a, c
+        0x3d,             // dec a             0xff85
+        0x20, 0xfd,       // jr nz, 0xff85
+        0xc9,             // ret
+    ]);
+    for (at, counter) in [(0x200, 0x00), (0x210, 0x01), (0x220, 0x02)] {
+        #[rustfmt::skip]
+        put(at, &[
+            0xf5,                // push af
+            0xe5,                // push hl
+            0x21, counter, 0xc0, // ld hl, 0xc000 + counter
+            0x34,                // inc (hl)
+            0xe1,                // pop hl
+            0xf1,                // pop af
+            0xd9,                // reti
+        ]);
+    }
+    rom[0x14d] = rom[0x134..0x14d]
+        .iter()
+        .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
+    rom
+}
+
+/// Run whole frames of `oam_wait_rom` on both machines and compare
+/// everything they give, then whether each interrupt came at the same cycle
+/// and the same instruction. Returns how many interrupts came inside the
+/// countdown.
+#[cfg(feature = "instruction-cache-switch")]
+fn assert_same_waits(cached: &mut Machine, fetched: &mut Machine, frame: usize) -> usize {
+    assert_eq!(
+        cached.cpu.interrupt_log, fetched.cpu.interrupt_log,
+        "frame {frame}"
+    );
+    assert_eq!(
+        cached.save_state().unwrap(),
+        fetched.save_state().unwrap(),
+        "frame {frame}"
+    );
+    assert_eq!(cached.mb.sound.samples(), fetched.mb.sound.samples());
+    assert!(cached.mb.lcd.framebuffer == fetched.mb.lcd.framebuffer);
+    fetched.cpu.interrupt_log = Some(Vec::new());
+    let log = cached.cpu.interrupt_log.replace(Vec::new()).unwrap();
+    log.iter()
+        .filter(|(_, pc, _)| (0xff85..=0xff86).contains(pc))
+        .count()
+}
+
+#[test]
+#[cfg(feature = "instruction-cache-switch")]
+fn interrupts_land_on_the_same_turn_of_a_countdown() {
+    for cgb in [false, true] {
+        for double_speed in [false, true] {
+            let rom = oam_wait_rom(cgb);
+            let mut cached = Machine::new(rom, None, None, true, EXACT_RATE).unwrap();
+            run_frames(&mut cached, 400);
+            assert_ne!(cached.read(0xc000), 0, "the cartridge runs");
+            if double_speed {
+                if !cgb {
+                    continue;
+                }
+                cached.mb.key1 = 0x80;
+                cached.mb.double_speed = true;
+                cached.mb.lcd.speed_shift = 1;
+                cached.mb.sound.speed_shift = 1;
+            }
+            cached.cpu.interrupt_log = Some(Vec::new());
+            cached.mb.skipped_countdown_turns = 0;
+            let mut fetched = fetching_copy(&cached);
+            let mut inside = 0;
+            for frame in 0..300 {
+                for machine in [&mut cached, &mut fetched] {
+                    if frame % 30 == 0 {
+                        play_notes(machine);
+                    }
+                    machine.begin_frame(frame % 3 == 0, true);
+                    assert!(machine.run_frame().unwrap());
+                }
+                inside += assert_same_waits(&mut cached, &mut fetched, frame);
+            }
+            assert!(inside > 10_000, "cgb {cgb}, {inside} inside");
+            assert!(
+                cached.mb.skipped_countdown_turns > 50_000,
+                "cgb {cgb}, {} skipped",
+                cached.mb.skipped_countdown_turns
+            );
+            assert_eq!(fetched.mb.skipped_countdown_turns, 0);
+        }
+    }
+}
+
+/// Breakpoints on the call of the wait and in the timer handler that
+/// interrupts it, and one on each byte of the countdown itself.
+#[test]
+#[cfg(feature = "instruction-cache-switch")]
+fn breakpoints_around_a_countdown_stop_as_fetching_does() {
+    let mut start = Machine::new(oam_wait_rom(false), None, None, true, EXACT_RATE).unwrap();
+    run_frames(&mut start, 120);
+    start.cpu.interrupt_log = Some(Vec::new());
+    for address in [0x0172u16, 0x0220, 0xff85, 0xff86] {
+        let mut cached = start.clone();
+        let mut fetched = fetching_copy(&start);
+        let original = cached.read(address);
+        let set = |machine: &mut Machine, byte| {
+            if address < 0x4000 {
+                machine.mb.override_rom(0, address, byte).unwrap();
+            } else {
+                machine.write(address, byte);
+            }
+        };
+        let mut stops = [Vec::new(), Vec::new()];
+        for machine in [&mut cached, &mut fetched] {
+            set(machine, 0xdb);
+        }
+        for frame in 0..20 {
+            for (machine, stops) in [&mut cached, &mut fetched].into_iter().zip(&mut stops) {
+                machine.begin_frame(frame % 4 == 0, true);
+                while !machine.run_frame().unwrap() {
+                    assert_eq!(machine.cpu.pc, i64::from(address), "frame {frame}");
+                    stops.push((machine.cpu.cycles, machine.cpu.a));
+                    step_over(machine, |machine, stopped| {
+                        set(machine, if stopped { original } else { 0xdb });
+                    });
+                }
+            }
+            assert_eq!(stops[0], stops[1], "{address:#x}, frame {frame}");
+            assert_same_waits(&mut cached, &mut fetched, frame);
+        }
+        assert!(stops[0].len() > 20, "{address:#x}, {}", stops[0].len());
+    }
 }
 
 /// A 32 KiB cartridge that keeps changing what the LCD interrupts on, with

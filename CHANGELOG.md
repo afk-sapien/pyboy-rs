@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Changed
+
+- Faster waits for an OAM transfer. The turns of a countdown in high RAM,
+  `dec a` and `jr nz` back to it, now run at once where they ran one
+  instruction at a time. Interrupts still land on the same instruction at
+  the same cycle, and breakpoints and single steps stop as before. Pictures,
+  audio and save states do not change.
+
 ### Fixed
 
 - A save state of an MBC5 cartridge in ROM bank 256 to 511 loaded in bank
