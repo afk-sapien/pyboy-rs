@@ -55,6 +55,27 @@ runs the wait for an OAM transfer faster. It holds no change to the API.
 - The release workflow smoke-tests each wheel on Python 3.14 too, the
   newest version the test workflow runs.
 
+### Conformance
+
+The scores of `tools/conformance.py` are those of 0.2.0, 99 of 145 on DMG and
+107 of 200 on CGB, with the same verdict on each of the 440 results.
+
+### Speed
+
+Instructions retired in `examples/benchmark.rs` on the default release build
+(no PGO), counted by `tools/icount.py` under Cachegrind, 0.2.1 against
+v0.2.0. Both versions gave the same outputs in every cell:
+
+| Game | Batch | Frame | Audio | Render |
+| --- | ---: | ---: | ---: | ---: |
+| Red | -3.24% | -3.24% | -1.16% | -1.48% |
+| Yellow | -3.66% | -3.66% | -1.18% | -1.48% |
+| Gold | -1.89% | -1.90% | -0.90% | -1.10% |
+| Silver | -0.00% | -0.01% | -0.01% | -0.01% |
+| Crystal | -1.51% | -1.51% | -0.80% | -0.95% |
+
+Counts measure work, not time.
+
 ## 0.2.0
 
 pyboy-rs now follows the Game Boy hardware where it and PyBoy differ. Up to

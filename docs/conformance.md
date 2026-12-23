@@ -8,7 +8,8 @@ starting point for picking accuracy fixes.
 
 ## Scores
 
-Run on 2026-11-25 on 0.2.0, through the Linux x86_64 wheel of the release.
+Run on 2026-12-22 on 0.2.1, through the Linux x86_64 wheel of the release dry
+run. 0.2.0 gives the same verdict on every test.
 Each cell is passed tests out of tests run on that model.
 
 | Suite | DMG | CGB |
@@ -38,6 +39,7 @@ revisions are left out of the counts (see [Method](#method)).
 | STAT line | [#56](https://github.com/afk-sapien/pyboy-rs/pull/56) | 96 of 145 | 105 of 200 |
 | Mode 3 and fine scroll | [#58](https://github.com/afk-sapien/pyboy-rs/pull/58) | 99 of 145 | 107 of 200 |
 | Release 0.2.0 | v0.2.0 | 99 of 145 | 107 of 200 |
+| Release 0.2.1 | v0.2.1 | 99 of 145 | 107 of 200 |
 
 0.2.0 passes 51 tests more than 0.1.9 (the first run) and fails none that
 0.1.9 passes. #60 and the release commit give the same 440 results as #58.
@@ -269,6 +271,6 @@ and model, with the frames run and the reason for each verdict) and the
 compared pictures. The first run is kept in `data/conformance/2026-11-18` in
 the maintainer checkout, the runs before and after #41 in
 `data/conformance/2026-11-18-f020652` and `2026-11-18-io-reads`, the run
-after #42 in `2026-11-18-hdma`, and the runs of the 0.1.9 and 0.2.0 wheels in
-`2026-11-19-v0.1.9` and `2026-11-25-v0.2.0`. `data/` is not part of the
-repository.
+after #42 in `2026-11-18-hdma`, and the runs of the 0.1.9, 0.2.0 and 0.2.1
+wheels in `2026-11-19-v0.1.9`, `2026-11-25-v0.2.0` and `2026-12-22-v0.2.1`.
+`data/` is not part of the repository.
