@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
+
+This release fixes save states, RAM and bank switching on cartridge types
+that few games use, refuses broken save states that could crash a run, and
+runs the wait for an OAM transfer faster. It holds no change to the API.
 
 ### Changed
 
