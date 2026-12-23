@@ -1,6 +1,10 @@
 # Changelog
 
-## Unreleased
+## 0.2.1
+
+This release fixes save states, RAM and bank switching on cartridge types
+that few games use, refuses broken save states that could crash a run, and
+runs the wait for an OAM transfer faster. It holds no change to the API.
 
 ### Changed
 
@@ -50,6 +54,54 @@
   and `tick` returns False unless the stop came in the last frame asked for.
 - The release workflow smoke-tests each wheel on Python 3.14 too, the
   newest version the test workflow runs.
+
+### Conformance
+
+The scores of `tools/conformance.py` are those of 0.2.0, 99 of 145 on DMG and
+107 of 200 on CGB, with the same verdict on each of the 440 results.
+
+### Speed
+
+Frames per second of the emulator core alone, without Python, each side built
+as its Linux x86_64 wheel is (with PGO from its own profile). 0.2.1 (6186d6d,
+the same core code as this release) against v0.2.0, best of 9 rounds of
+43,200 frames, with three cells at a time on a core each. Each round ran
+0.2.0, 0.2.1 and 0.2.0 again. The figure in brackets is the second 0.2.0 run
+against the first, which would be 0 without noise. "Input" presses seeded
+random buttons. Both versions ended in the same states and drew the same
+pictures.
+
+| Game | Input | Picture off | Every 30th frame | Every frame |
+| --- | --- | ---: | ---: | ---: |
+| Red | idle | +4.6% (-0.7%) | +9.3% (-7.9%) | +2.7% (+0.5%) |
+| Red | input | +4.7% (+0.3%) | +3.6% (+1.2%) | +1.8% (-0.3%) |
+| Yellow | idle | +5.3% (-0.1%) | +11.5% (-2.7%) | +1.5% (-0.3%) |
+| Yellow | input | +4.2% (-0.4%) | +4.5% (+0.8%) | +1.1% (+0.1%) |
+| Gold | idle | +1.2% (-0.5%) | +2.4% (+0.5%) | +1.9% (-0.2%) |
+| Gold | input | +3.4% (+0.3%) | +3.5% (-0.1%) | +2.4% (+0.9%) |
+| Silver | idle | +0.7% (-0.1%) | +1.3% (-0.2%) | +0.2% (-0.3%) |
+| Silver | input | +0.8% (-3.1%) | +2.9% (-1.1%) | +2.0% (+0.0%) |
+| Crystal | idle | +0.4% (-1.4%) | +3.5% (+1.2%) | +1.2% (-0.8%) |
+| Crystal | input | +3.5% (-1.3%) | +3.8% (+0.2%) | +1.4% (+0.5%) |
+
+No best rate is slower. The machine was in use, so changes of 1% to 3% are
+near the noise, and the two idle cells above 9% are too noisy to take as
+gains of that size. Time spent in Python is not in these numbers. The other
+four wheels are built without PGO and were not timed.
+
+Instructions retired in `examples/benchmark.rs` on the default release build
+(no PGO), counted by `tools/icount.py` under Cachegrind, 0.2.1 against
+v0.2.0. Both versions gave the same outputs in every cell:
+
+| Game | Batch | Frame | Audio | Render |
+| --- | ---: | ---: | ---: | ---: |
+| Red | -3.24% | -3.24% | -1.16% | -1.48% |
+| Yellow | -3.66% | -3.66% | -1.18% | -1.48% |
+| Gold | -1.89% | -1.90% | -0.90% | -1.10% |
+| Silver | -0.00% | -0.01% | -0.01% | -0.01% |
+| Crystal | -1.51% | -1.51% | -0.80% | -0.95% |
+
+Counts measure work, not time.
 
 ## 0.2.0
 
