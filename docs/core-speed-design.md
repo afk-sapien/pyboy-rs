@@ -872,6 +872,43 @@ Each of these needs its own measurement and proof before it is built.
     loop, on the VBlank vector and none, the registers, cycle counts,
     interrupt logs, save states, sound and pictures match plain fetching
     after each frame.
+11. Late sound: while no samples are asked for, the channels lag behind and
+    run only when something can see them. Declined after a prototype. The bar
+    was 0.4 s of thread CPU a game hour on each of three games.
+
+    The scheduler reads four values from the sound clock: the clock itself,
+    the next 512 Hz step, the next sample and the cycles to the next event.
+    The prototype kept all four as they are, so slice lengths did not move.
+    It had two parts:
+    - Lag: the channel timers run up only at a register write, a wave RAM or
+      PCM read, a sweep that changes the period, and a save.
+    - Closed form: the next sample target moves in one step where main adds
+      once a sample. Inside one power of two each addition adds the same
+      amount, ties included from the second addition on, and the plain loop
+      runs across the border. It matched the loop bit for bit in a test over
+      every allowed sample rate and all sizes up to 2^53.
+
+    Real PokeSim play, one game hour a run, seconds in the emulator, main at
+    f15a0320, each build with its own newly recorded profile, two alternating
+    rounds:
+
+    | Game | Main | Both, saved | Closed form alone | Lag alone |
+    | --- | ---: | ---: | ---: | ---: |
+    | Red | 6.07, 6.17 | 0.20, 0.25 | 0.15, 0.26 | 0.10, 0.25 |
+    | Gold | 7.91, 7.95 | 0.16, 0.12 | 0.17, 0.19 | 0.16, 0.18 |
+    | Crystal | 8.02, 8.05 | 0.13, 0.18 | 0.24, 0.05 | 0.13, 0.06 |
+
+    The best single pair saved 0.26 s, so more rounds would not have reached
+    the bar. The parts do not add up: both together save about as much as
+    either alone. Save states, apart from the host time in the cartridge
+    clock, and the decisions and frame counts were the same as main in every
+    run. The benchmark ROMs and play with samples on were not timed, since
+    the bar was already missed.
+
+    An earlier round with main's profile on the changed code read up to
+    0.43 s slower. The profile no longer matched `run_frame` and five other
+    hot functions, so that round says nothing about the change. A prototype
+    needs its own recorded profile before it is timed.
 
 ## Open items
 
