@@ -909,6 +909,41 @@ Each of these needs its own measurement and proof before it is built.
     0.43 s slower. The profile no longer matched `run_frame` and five other
     hot functions, so that round says nothing about the change. A prototype
     needs its own recorded profile before it is timed.
+12. Skipping loops whose turns change nothing. Declined after a count, with
+    nothing built. A turn runs from one arrival at the target of a jump back
+    of under 128 bytes to the next. It is still when it writes nothing, does
+    not halt and leaves every register and IME as it was. It could be skipped
+    when it follows another still turn of the same loop in the same slice.
+    The rule looks at no address, title or byte pattern.
+
+    Real PokeSim play, frames 14,400 to 230,400, on main at f15a0320 with a
+    counter added, share of all instructions that could be skipped:
+
+    | What the loop reads | Red | Gold | Crystal |
+    | --- | ---: | ---: | ---: |
+    | RAM or ROM only | 9.3% | 7.1% | 8.6% |
+    | LY or STAT | 3.5% | 1.3% | 0.7% |
+
+    The ceiling is an estimate, not a timed build: the time a sampling
+    profile found in the main polling loops, times the share of their turns
+    that could be skipped. In seconds a game hour, at no cost for finding
+    and skipping:
+
+    | | Red | Gold | Crystal |
+    | --- | ---: | ---: | ---: |
+    | RAM or ROM loops | 0.17 | 0.25 | 0.34 |
+    | LY loops | 0.19 | 0.07 | 0.03 |
+    | Both | 0.36 | 0.32 | 0.37 |
+
+    That is under the bar of 0.4 s on all three. The real gain would be
+    lower, since Gold and Crystal would skip only about 21 instructions at a
+    time in the RAM or ROM loops, over 3 million times an hour.
+
+    Of 4,625 public test ROM files, run for 600 frames on each model, 51
+    could skip over 1% of their instructions in RAM or ROM loops and 192 in
+    LY or STAT loops. In all 51 the loop itself runs from RAM. No public ROM
+    covers a RAM poll from ROM code, the main case in these games, so a
+    proof would have needed test ROMs of our own.
 
 ## Open items
 
