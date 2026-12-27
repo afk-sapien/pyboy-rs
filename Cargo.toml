@@ -9,6 +9,11 @@ edition = "2024"
 license = "LGPL-3.0-only"
 rust-version = "1.85"
 
+# Limits in clippy.toml. CI turns warnings into errors.
+[workspace.lints.clippy]
+too_many_lines = "warn"
+cognitive_complexity = "warn"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

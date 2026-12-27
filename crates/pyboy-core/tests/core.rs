@@ -1497,6 +1497,7 @@ fn breakpoints_around_a_countdown_stop_as_fetching_does() {
 /// on, and the timer handler reads STAT. Counters in work RAM show that
 /// the handlers ran and the LCD went off.
 #[cfg(feature = "instruction-cache-switch")]
+#[allow(clippy::too_many_lines)] // One program, listed instruction by instruction.
 fn lcd_source_rom(cgb: bool) -> Vec<u8> {
     let mut rom = vec![0u8; 0x8000];
     let mut put = |at: usize, code: &[u8]| rom[at..at + code.len()].copy_from_slice(code);

@@ -163,13 +163,13 @@ pub fn advance_noise(channel: &mut NoiseChannel, cycles: i64, divider: &mut Divi
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
-    struct Lcg(u64);
+    pub(crate) struct Lcg(pub u64);
 
     impl Lcg {
-        fn below(&mut self, bound: i64) -> i64 {
+        pub fn below(&mut self, bound: i64) -> i64 {
             self.0 = self
                 .0
                 .wrapping_mul(6364136223846793005)

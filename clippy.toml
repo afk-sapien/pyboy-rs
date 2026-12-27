@@ -1,0 +1,4 @@
+# The largest function outside the generated opcodes.rs, by each measure.
+# Split a function that goes over instead of raising these.
+too-many-lines-threshold = 88
+cognitive-complexity-threshold = 24

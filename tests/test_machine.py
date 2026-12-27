@@ -17,6 +17,15 @@ CGB_MODE = {0xff4d, 0xff55, 0xff56, 0xff69, 0xff6b, 0xff6c, 0xff70, 0xff74}
 UNUSED_BITS = {0xff02: 0x7c, 0xff07: 0xf8, 0xff0f: 0xe0, 0xff41: 0x80, 0xff4d: 0x7e, 0xff6c: 0xfe, 0xff75: 0x8f}
 
 
+def demo_rom(color):
+    """The demo ROM's bytes, marked as a CGB cartridge when `color` is set."""
+    rom = bytearray(DEMO.read_bytes())
+    if color:
+        rom[0x143] = 128
+        rom[0x14d] = (-sum(rom[0x134:0x14d]) - 25) & 255
+    return rom
+
+
 def hardware_read(address, upstream, cgb, cgb_mode):
     """What pyboy-rs reads where PyBoy 2.7.0 reads `upstream`, by the IO read
     divergences in docs/compatibility.md. None for the OAM DMA source and the
@@ -44,10 +53,7 @@ READ_ADDRESSES = list(range(0xc000, 0xe000)) + list(range(0xff00, 0x10000))
 @pytest.mark.parametrize("color_cartridge", [False, True])
 @pytest.mark.parametrize("render,sound", [(True, True), (False, False)])
 def test_demo_frames(cgb, color_cartridge, render, sound, digests):
-    data = bytearray(DEMO.read_bytes())
-    if color_cartridge:
-        data[0x143] = 128
-        data[0x14d] = (-sum(data[0x134:0x14d]) - 25) & 255
+    data = demo_rom(color_cartridge)
     reference = PyBoy(io.BytesIO(data), window="null", cgb=cgb)
     reference.set_emulation_speed(0)
     native = Machine(bytes(data), cgb=cgb)

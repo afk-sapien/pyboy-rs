@@ -7,7 +7,8 @@
     unused_mut,
     unused_assignments,
     unused_variables,
-    clippy::all
+    clippy::all,
+    clippy::too_many_lines
 )]
 use crate::cpu::{Bus, Cpu};
 const FLAGC: i64 = 4;
