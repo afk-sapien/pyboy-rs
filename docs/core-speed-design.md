@@ -872,6 +872,78 @@ Each of these needs its own measurement and proof before it is built.
     loop, on the VBlank vector and none, the registers, cycle counts,
     interrupt logs, save states, sound and pictures match plain fetching
     after each frame.
+11. Late sound: while no samples are asked for, the channels lag behind and
+    run only when something can see them. Declined after a prototype. The bar
+    was 0.4 s of thread CPU a game hour on each of three games.
+
+    The scheduler reads four values from the sound clock: the clock itself,
+    the next 512 Hz step, the next sample and the cycles to the next event.
+    The prototype kept all four as they are, so slice lengths did not move.
+    It had two parts:
+    - Lag: the channel timers run up only at a register write, a wave RAM or
+      PCM read, a sweep that changes the period, and a save.
+    - Closed form: the next sample target moves in one step where main adds
+      once a sample. Inside one power of two each addition adds the same
+      amount, ties included from the second addition on, and the plain loop
+      runs across the border. It matched the loop bit for bit in a test over
+      every allowed sample rate and all sizes up to 2^53.
+
+    Real PokeSim play, one game hour a run, seconds in the emulator, main at
+    f15a0320, each build with its own newly recorded profile, two alternating
+    rounds:
+
+    | Game | Main | Both, saved | Closed form alone | Lag alone |
+    | --- | ---: | ---: | ---: | ---: |
+    | Red | 6.07, 6.17 | 0.20, 0.25 | 0.15, 0.26 | 0.10, 0.25 |
+    | Gold | 7.91, 7.95 | 0.16, 0.12 | 0.17, 0.19 | 0.16, 0.18 |
+    | Crystal | 8.02, 8.05 | 0.13, 0.18 | 0.24, 0.05 | 0.13, 0.06 |
+
+    The best single pair saved 0.26 s, so more rounds would not have reached
+    the bar. The parts do not add up: both together save about as much as
+    either alone. Save states, apart from the host time in the cartridge
+    clock, and the decisions and frame counts were the same as main in every
+    run. The benchmark ROMs and play with samples on were not timed, since
+    the bar was already missed.
+
+    An earlier round with main's profile on the changed code read up to
+    0.43 s slower. The profile no longer matched `run_frame` and five other
+    hot functions, so that round says nothing about the change. A prototype
+    needs its own recorded profile before it is timed.
+12. Skipping loops whose turns change nothing. Declined after a count, with
+    nothing built. A turn runs from one arrival at the target of a jump back
+    of under 128 bytes to the next. It is still when it writes nothing, does
+    not halt and leaves every register and IME as it was. It could be skipped
+    when it follows another still turn of the same loop in the same slice.
+    The rule looks at no address, title or byte pattern.
+
+    Real PokeSim play, frames 14,400 to 230,400, on main at f15a0320 with a
+    counter added, share of all instructions that could be skipped:
+
+    | What the loop reads | Red | Gold | Crystal |
+    | --- | ---: | ---: | ---: |
+    | RAM or ROM only | 9.3% | 7.1% | 8.6% |
+    | LY or STAT | 3.5% | 1.3% | 0.7% |
+
+    The ceiling is an estimate, not a timed build: the time a sampling
+    profile found in the main polling loops, times the share of their turns
+    that could be skipped. In seconds a game hour, at no cost for finding
+    and skipping:
+
+    | | Red | Gold | Crystal |
+    | --- | ---: | ---: | ---: |
+    | RAM or ROM loops | 0.17 | 0.25 | 0.34 |
+    | LY loops | 0.19 | 0.07 | 0.03 |
+    | Both | 0.36 | 0.32 | 0.37 |
+
+    That is under the bar of 0.4 s on all three. The real gain would be
+    lower, since Gold and Crystal would skip only about 21 instructions at a
+    time in the RAM or ROM loops, over 3 million times an hour.
+
+    Of 4,625 public test ROM files, run for 600 frames on each model, 51
+    could skip over 1% of their instructions in RAM or ROM loops and 192 in
+    LY or STAT loops. In all 51 the loop itself runs from RAM. No public ROM
+    covers a RAM poll from ROM code, the main case in these games, so a
+    proof would have needed test ROMs of our own.
 
 ## Open items
 
