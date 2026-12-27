@@ -96,6 +96,7 @@ impl Cpu {
     /// vector is chosen after the high byte of the return address is pushed,
     /// so a push onto IE (0xffff) can move the dispatch to another interrupt,
     /// or cancel it and jump to 0x0000 with IF unchanged.
+    #[cfg_attr(not(feature = "instruction-cache-switch"), allow(unused_variables))]
     pub fn handle_interrupt<B: Bus>(&mut self, bus: &mut B, pending: i64) {
         #[cfg(feature = "instruction-cache-switch")]
         if let Some(log) = &mut self.interrupt_log {

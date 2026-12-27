@@ -117,7 +117,8 @@ def main():
         "// Original project: https://github.com/Baekalfen/PyBoy",
         "// SPDX-License-Identifier: LGPL-3.0-only",
         "// HALT, DI and EI call Cpu methods instead of the upstream bodies.",
-        "#![allow(unused_parens, unused_mut, unused_assignments, unused_variables, clippy::all)]",
+        "#![allow(unused_parens, unused_mut, unused_assignments, unused_variables, clippy::all,"
+        " clippy::too_many_lines)]",
         "use crate::cpu::{Bus, Cpu};",
         "const FLAGC: i64 = 4;", "const FLAGH: i64 = 5;",
         "const FLAGN: i64 = 6;", "const FLAGZ: i64 = 7;",

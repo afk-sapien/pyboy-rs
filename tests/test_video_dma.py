@@ -4,7 +4,7 @@ import random
 import pytest
 from pyboy import PyBoy as Reference
 from pyboy_rs import PyBoy
-from test_machine import DEMO
+from test_machine import demo_rom
 from test_api import state
 
 
@@ -21,10 +21,7 @@ def start(ref, native):
 
 @pytest.mark.parametrize("cgb", [False, True])
 def test_scrolling_window_edges_and_palette_changes_match_reference(cgb):
-    rom = bytearray(DEMO.read_bytes())
-    if cgb:
-        rom[0x143] = 128
-        rom[0x14d] = (-sum(rom[0x134:0x14d]) - 25) & 255
+    rom = demo_rom(cgb)
     rng = random.Random(271)
     vram = [list(rng.randbytes(8192)), list(rng.randbytes(8192))]
     # More than ten overlapping sprites exercise selection, ties and clipping.
@@ -70,10 +67,7 @@ def test_scrolling_window_edges_and_palette_changes_match_reference(cgb):
 @pytest.mark.parametrize("cgb", [False, True])
 @pytest.mark.parametrize("dma_mode", [3, 0x83])
 def test_vram_palettes_window_sprites_dma_and_speed(cgb, dma_mode):
-    rom = bytearray(DEMO.read_bytes())
-    if cgb:
-        rom[0x143] = 128
-        rom[0x14d] = (-sum(rom[0x134:0x14d]) - 25) & 255
+    rom = demo_rom(cgb)
     with Reference(io.BytesIO(rom), window="null", cgb=cgb) as ref, PyBoy(io.BytesIO(rom), cgb=cgb) as native:
         rng = random.Random(270)
         vram = [list(rng.randbytes(8192)), list(rng.randbytes(8192))]

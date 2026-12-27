@@ -70,18 +70,7 @@ mod tests {
 #[cfg(test)]
 mod lag_tests {
     use super::*;
-
-    struct Lcg(u64);
-
-    impl Lcg {
-        fn below(&mut self, bound: i64) -> i64 {
-            self.0 = self
-                .0
-                .wrapping_mul(6364136223846793005)
-                .wrapping_add(1442695040888963407);
-            ((self.0 >> 33) % bound as u64) as i64
-        }
-    }
+    use crate::channel_clock::tests::Lcg;
 
     // The tick before the lag: every channel runs the generated loop on
     // every tick, and samples mix with branches. It also compares the clock

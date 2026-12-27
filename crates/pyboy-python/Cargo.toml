@@ -21,3 +21,6 @@ pyo3 = { version = "=0.29.2", features = ["abi3-py311"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 libc = "=0.2.189"
+
+[lints]
+workspace = true

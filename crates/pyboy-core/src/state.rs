@@ -3,8 +3,10 @@
 use crate::{
     cartridge::{CLOCK_LIMIT, Cartridge, Controller, Rtc},
     cpu::Cpu,
-    lcd::{ColorPalette, FRAME_CYCLES},
+    lcd::{ColorPalette, FRAME_CYCLES, Lcd},
     mb::{Hdma, Machine, now},
+    serial::Serial,
+    sound::Sound,
     timer::{NO_OVERFLOW, Timer},
 };
 
@@ -639,7 +641,24 @@ impl Machine {
                 }
             }
         }
-        let cpu = &mut self.cpu;
+        Self::codec_cpu(c, &mut self.cpu)?;
+        Self::codec_lcd(c, &mut mb.lcd, cgb)?;
+        Self::codec_sound(c, &mut mb.sound)?;
+        Self::codec_picture(c, &mut mb.lcd)?;
+        c.bytes(&mut mb.ram[..if cgb { 32768 } else { 8192 }])?;
+        c.bytes(&mut mb.ram[0xfea0..0xff00])?;
+        c.bytes(&mut mb.ram[0xff00..0xff4c])?;
+        c.bytes(&mut mb.ram[0xff80..0xffff])?;
+        c.bytes(&mut mb.ram[0xff4c..0xff80])?;
+        Self::codec_timer(c, &mut mb.timer)?;
+        Self::codec_cartridge(c, &mut mb.cartridge, wall)?;
+        c.byte(&mut mb.interaction.directional)?;
+        c.byte(&mut mb.interaction.standard)?;
+        Self::codec_serial(c, &mut mb.serial)?;
+        Self::restore_lcd_clock(c, &mut mb.lcd)
+    }
+
+    fn codec_cpu(c: &mut Codec, cpu: &mut Cpu) -> Result<(), &'static str> {
         for reg in [
             &mut cpu.a, &mut cpu.f, &mut cpu.b, &mut cpu.c, &mut cpu.d, &mut cpu.e,
         ] {
@@ -656,7 +675,10 @@ impl Machine {
         c.int(&mut cpu.interrupts_flag_register, 1)?;
         c.int(&mut cpu.cycles, 8)?;
 
-        let lcd = &mut mb.lcd;
+        Ok(())
+    }
+
+    fn codec_lcd(c: &mut Codec, lcd: &mut Lcd, cgb: bool) -> Result<(), &'static str> {
         c.bytes(&mut lcd.vram[0])?;
         c.bytes(&mut lcd.oam)?;
         for reg in [
@@ -697,7 +719,10 @@ impl Machine {
             c.palette(&mut lcd.obj_color)?;
         }
 
-        let sound = &mut mb.sound;
+        Ok(())
+    }
+
+    fn codec_sound(c: &mut Codec, sound: &mut Sound) -> Result<(), &'static str> {
         c.size(&mut sound.audiobuffer_head, 8)?;
         let mut samples_per_frame = (sound.sample_rate / 60) as usize;
         c.size(&mut samples_per_frame, 8)?;
@@ -733,19 +758,20 @@ impl Machine {
         sound.wavechannel.codec(c)?;
         sound.noisechannel.codec(c)?;
 
+        Ok(())
+    }
+
+    fn codec_picture(c: &mut Codec, lcd: &mut Lcd) -> Result<(), &'static str> {
         for (pixel, attr) in lcd.framebuffer.iter_mut().zip(&mut lcd.attributes) {
             let mut value = i64::from(*pixel);
             c.int(&mut value, 4)?;
             *pixel = value as u32;
             c.byte(attr)?;
         }
-        c.bytes(&mut mb.ram[..if cgb { 32768 } else { 8192 }])?;
-        c.bytes(&mut mb.ram[0xfea0..0xff00])?;
-        c.bytes(&mut mb.ram[0xff00..0xff4c])?;
-        c.bytes(&mut mb.ram[0xff80..0xffff])?;
-        c.bytes(&mut mb.ram[0xff4c..0xff80])?;
+        Ok(())
+    }
 
-        let timer = &mut mb.timer;
+    fn codec_timer(c: &mut Codec, timer: &mut Timer) -> Result<(), &'static str> {
         c.byte(&mut timer.div)?;
         c.byte(&mut timer.tima)?;
         c.int(&mut timer.div_counter, 2)?;
@@ -758,7 +784,10 @@ impl Machine {
         c.int(&mut timer.last_cycles, 8)?;
         c.int(&mut timer.cycles_to_interrupt, 8)?;
 
-        let cart = &mut mb.cartridge;
+        Ok(())
+    }
+
+    fn codec_cartridge(c: &mut Codec, cart: &mut Cartridge, wall: f64) -> Result<(), &'static str> {
         // The ROM bank's low 8 bits, as PyBoy saves them. MBC5 bit 8 is in
         // the pyboy-rs section, which is read after this.
         let mut rombank_low = cart.rombank_selected & 0xff;
@@ -807,10 +836,10 @@ impl Machine {
         if c.reading {
             cart.fix_loaded_banks();
         }
-        c.byte(&mut mb.interaction.directional)?;
-        c.byte(&mut mb.interaction.standard)?;
+        Ok(())
+    }
 
-        let serial = &mut mb.serial;
+    fn codec_serial(c: &mut Codec, serial: &mut Serial) -> Result<(), &'static str> {
         c.byte(&mut serial.sb)?;
         c.byte(&mut serial.sc)?;
         c.byte(&mut serial.transfer_enabled)?;
@@ -823,6 +852,11 @@ impl Machine {
         ] {
             c.int(value, 8)?;
         }
+        Ok(())
+    }
+
+    /// Rebuild the LCD fields a loaded state does not hold.
+    fn restore_lcd_clock(c: &Codec, lcd: &mut Lcd) -> Result<(), &'static str> {
         if c.reading {
             if lcd.speed_shift > 1
                 || !(0..=FRAME_CYCLES * 2).contains(&lcd.clock)

@@ -2,13 +2,7 @@
 // first fix that PyBoy does not have, and the generator is retired (see
 // docs/compatibility.md).
 // SPDX-License-Identifier: LGPL-3.0-only
-#![allow(
-    unused_parens,
-    unused_mut,
-    unused_assignments,
-    unreachable_code,
-    clippy::all
-)]
+#![allow(unused_parens, unused_assignments, unreachable_code, clippy::all)]
 #[derive(Debug, Clone)]
 pub struct ToneChannel {
     pub wavetables: Vec<Vec<i64>>,
