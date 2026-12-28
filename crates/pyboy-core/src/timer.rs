@@ -10,20 +10,20 @@ pub const NO_OVERFLOW: i64 = i64::MIN;
 /// 0 and 1 select: bit 9, 3, 5 or 7. This is that bit's period in cycles.
 const PERIOD: [i64; 4] = [1024, 16, 64, 256];
 
-/// The cycles from a TIMA overflow to its reload from TMA and the interrupt
-/// flag. TMA writes reach TIMA for as long again after the reload.
+/// Cycles from a TIMA overflow to its reload and interrupt flag. TMA writes
+/// reach TIMA for as long again after the reload.
 const RELOAD: i64 = 4;
 
 /// DIV, TIMA, TMA and TAC.
 ///
-/// DIV is the high byte of a 16-bit system counter that counts every cycle,
-/// held as `div` and `div_counter`. While TAC bit 2 is set, TIMA counts on
-/// each falling edge of the counter bit TAC selects. A DIV or TAC write that
-/// takes that bit, or the enable bit with it, from 1 to 0 is a falling edge
-/// too. An overflowed TIMA reads 0 for 4 cycles, then takes TMA and sets the
-/// interrupt flag. A TIMA write in those 4 cycles cancels the reload and
-/// the flag. In the 4 cycles after the reload a TIMA write is ignored and a
-/// TMA write sets TIMA too. The reload goes ahead with the timer stopped.
+/// `div` and `div_counter` are the high and low byte of the system counter,
+/// which counts every cycle. TIMA counts falling edges of the counter bit TAC
+/// selects ANDed with TAC bit 2, so a DIV or TAC write can count too.
+///
+/// An overflowed TIMA reads 0 for 4 cycles, then takes TMA and sets the
+/// interrupt flag, even with the timer stopped. A TIMA write in those 4 cycles
+/// cancels both. In the 4 cycles after the reload a TIMA write is ignored and
+/// a TMA write sets TIMA too.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Timer {
     pub div: u8,
@@ -33,13 +33,11 @@ pub struct Timer {
     pub tac: u8,
     pub cycles_to_interrupt: i64,
     pub last_cycles: i64,
-    /// The cycle TIMA last overflowed at, or `NO_OVERFLOW`. Only the 8
-    /// cycles after it matter: the reload is due at 4, and writes act on it
-    /// until 8.
+    /// The cycle TIMA last overflowed at, or `NO_OVERFLOW`. It matters for 8
+    /// cycles: the reload is due at 4, and writes act on it until 8.
     pub overflow: i64,
-    /// `next_interrupt()` as of the last tick or write, which the slice loop
-    /// reads at every slice end. Not saved. Code that sets the fields above
-    /// directly calls `refresh` after.
+    /// Cached `next_interrupt()`. Not saved. Call `refresh` after setting the
+    /// fields above directly.
     pub due: i64,
 }
 
@@ -60,7 +58,6 @@ impl Default for Timer {
 }
 
 impl Timer {
-    /// The system counter, whose high byte is DIV.
     #[inline]
     fn system_counter(&self) -> i64 {
         (i64::from(self.div) << 8) + self.div_counter
@@ -71,29 +68,25 @@ impl Timer {
         PERIOD[usize::from(self.tac & 3)]
     }
 
-    /// The value of TAC's falling edge detector: the enable bit and the
-    /// selected counter bit.
+    /// The input of the falling edge detector under `tac`.
     #[inline]
     fn selected(&self, tac: u8) -> bool {
         tac & 4 != 0 && self.system_counter() & (PERIOD[usize::from(tac & 3)] >> 1) != 0
     }
 
-    /// Whether TIMA overflowed and its reload is still due.
     #[inline]
     fn reload_due(&self) -> bool {
         self.overflow + RELOAD > self.last_cycles
     }
 
-    /// Whether the reload took place in the last 4 cycles, when TMA writes
-    /// still reach TIMA and TIMA writes are ignored.
+    /// Whether the reload took place in the last 4 cycles.
     #[inline]
     fn just_reloaded(&self) -> bool {
         !self.reload_due() && self.overflow + 2 * RELOAD > self.last_cycles
     }
 
-    /// The TIMA counter of the format 15 save state: the cycles since TIMA
-    /// last counted. It is 0 while the timer is stopped, which is what
-    /// PyBoy holds for a timer never started.
+    /// Cycles since TIMA last counted, for the format 15 save state. 0 while
+    /// stopped, which is what PyBoy holds for a timer never started.
     pub fn tima_counter(&self) -> i64 {
         if self.tac & 4 == 0 {
             0
@@ -102,10 +95,8 @@ impl Timer {
         }
     }
 
-    /// The cycle the timer next sets its interrupt flag, the reload after
-    /// the next overflow. `i64::MAX` while it is stopped with no reload due.
-    /// A tick that ends before it only counts, so the scheduler can merge
-    /// such ticks.
+    /// The cycle of the next interrupt flag, or `i64::MAX` while stopped with no
+    /// reload due. The scheduler can merge ticks that end before it.
     #[inline]
     pub fn next_interrupt(&self) -> i64 {
         if self.reload_due() {
@@ -125,7 +116,7 @@ impl Timer {
         self.due <= absolute_cycles
     }
 
-    /// Sets `due` from the fields, after code outside these methods set them.
+    /// Recompute `due`. Call it after setting fields directly.
     pub fn refresh(&mut self) {
         self.due = self.next_interrupt();
     }
@@ -138,8 +129,8 @@ impl Timer {
         };
     }
 
-    /// Run to `absolute_cycles`, counting every edge up to and including
-    /// it. Returns whether a reload set the interrupt flag.
+    /// Run to `absolute_cycles`, counting an edge on it too. Returns whether a
+    /// reload set the interrupt flag.
     pub fn tick(&mut self, absolute_cycles: i64) -> bool {
         let start = self.last_cycles;
         let cycles = absolute_cycles - start;
@@ -152,16 +143,14 @@ impl Timer {
         self.div = (total >> 8) as u8;
         self.div_counter = total & 0xff;
         if self.tac & 4 == 0 && self.overflow + RELOAD <= start {
-            // Stopped with no reload due, so only the system counter moves.
-            // This is what the rest of the tick and `schedule` would leave.
+            // Stopped with no reload due. This is what `schedule` would leave.
             self.due = i64::MAX;
             self.cycles_to_interrupt = MAX_CYCLES;
             return false;
         }
         let mut interrupt = false;
-        // A due reload overwrites any count before it, and an edge on the
-        // reload's own cycle counts from TMA, as SameBoy runs them in one
-        // M-cycle. Edges are counted after `from`.
+        // Edges are counted after `from`. A due reload overwrites any count before
+        // it, and an edge on its own cycle counts from TMA, as in SameBoy.
         let mut from = start;
         let reload = self.overflow + RELOAD;
         if reload > start && reload <= absolute_cycles {
@@ -173,7 +162,6 @@ impl Timer {
             let period = self.period();
             let mut next = from + period - ((counter + from - start) & (period - 1));
             while next <= absolute_cycles {
-                // A shift, as the period is a power of two.
                 let counts = ((absolute_cycles - next) >> period.trailing_zeros()) + 1;
                 let room = 256 - i64::from(self.tima);
                 if counts < room {
@@ -205,7 +193,7 @@ impl Timer {
         }
     }
 
-    /// A DIV write at `last_cycles`. The system counter restarts at 0.
+    /// A DIV write at `last_cycles`.
     pub fn reset(&mut self) {
         if self.selected(self.tac) {
             self.count();

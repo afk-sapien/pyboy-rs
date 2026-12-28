@@ -87,8 +87,7 @@ class TimerModel:
 
 @pytest.mark.parametrize("mode", range(4, 8))
 def test_running_timer_random_trace(mode, oracle):
-    """PyBoy keeps its own TIMA counter and reloads at once, so TIMA follows
-    the hardware model and DIV follows PyBoy."""
+    """TIMA is checked against TimerModel, since PyBoy reloads at once and keeps a separate TIMA counter."""
     native, reference, model = Timer(), oracle.timer.Timer(), TimerModel(mode)
     rng = random.Random(mode)
     native.tac = reference.TAC = mode

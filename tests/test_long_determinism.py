@@ -1,14 +1,7 @@
 """Long runs repeat exactly across processes and across a save state round trip.
 
-Three processes run the same input script (see ``long_determinism_runner``).
-Two run uninterrupted from boot and must print the same hash at every interval.
-The third loads the first one's midpoint save state in a fresh process and must
-match it on every later interval.
-
-``PYBOY_RS_DETERMINISM_FRAMES`` sets the run length (default 20,000 frames, the
-long-determinism workflow uses 200,000). Real games cannot ship with the repository. Set
-``PYBOY_RS_DETERMINISM_ROM`` to one or more ROM paths, separated by the path
-separator, to run them too. Games with a real-time clock run on a locked clock.
+``PYBOY_RS_DETERMINISM_FRAMES`` sets the run length (default 20,000).
+``PYBOY_RS_DETERMINISM_ROM`` adds ROM paths, separated by the path separator.
 """
 
 import io
@@ -71,7 +64,7 @@ def check(rom, sound, tmp_path):
 
 
 def play(pb, start, stop, render_last):
-    """Run the input script from frame ``start`` to ``stop``, rendering only the last frame if asked."""
+    """Run the input script over frames ``start`` to ``stop``."""
     frame = start
     while frame < stop:
         event = input_for(frame)
@@ -85,11 +78,8 @@ def play(pb, start, stop, render_last):
 
 @pytest.mark.parametrize("rendered", [True, False], ids=["rendered", "unrendered"])
 def test_first_frame_after_a_load_does_not_depend_on_the_loading_machine(rendered):
-    # Save states do not store the window line counter. On the demo ROM at
-    # frame 10,000 the window covers lines 89 and below, so a stale counter
-    # would draw it one line low. The saving run either rendered its last frame
-    # or never rendered at all. One machine loads the state fresh, another
-    # after rendering frames of its own.
+    # Save states do not store the window line counter. At frame 10,000 the demo ROM's window
+    # covers lines 89 and below, so a stale counter would draw it one line low.
     def emulator():
         pb = PyBoy(str(DEMO), window="null", sound_emulated=False)
         pb.set_emulation_speed(0)

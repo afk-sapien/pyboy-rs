@@ -47,8 +47,8 @@ impl Serial {
         self.cycles_to_interrupt = self.clock_target - self.clock;
     }
 
-    /// The cycle at which the serial clock reaches its target. A tick that
-    /// ends before it only counts, so the scheduler can merge such ticks.
+    /// The cycle at which the serial clock reaches its target. Ticks that end
+    /// before it only count, so the scheduler can merge them.
     #[inline]
     pub fn next_target(&self) -> i64 {
         self.last_cycles + self.clock_target - self.clock
@@ -69,7 +69,7 @@ impl Serial {
         self.clock += cycles;
         let interrupt = self.transfer_enabled != 0 && self.clock >= self.clock_target;
         if interrupt {
-            // Preserve upstream behavior, including the SC mask.
+            // PyBoy's mask. It keeps bit 7, which hardware clears.
             self.sc &= 0x80;
             self.transfer_enabled = 0;
             self.clock_target = MAX_CYCLES;

@@ -13,10 +13,9 @@ tools/conformance.py. OUT gets:
               verdict and the shootout's verdict for each rival
   summary.md  passed of run, per suite and emulator
 
-A rival's row counts as run when the shootout shows PASS or FAIL for it. Rows
-the shootout could not run on an emulator ("No result") are left out of that
-emulator's count. The pyboy-rs verdicts come from our tool, our ROM copies and
-our pass rules, not from the shootout's harness.
+A rival's row counts as run when the shootout shows PASS or FAIL for it, not
+"No result". The pyboy-rs verdicts come from our tool, ROM copies and pass
+rules, not from the shootout's harness.
 """
 
 import collections

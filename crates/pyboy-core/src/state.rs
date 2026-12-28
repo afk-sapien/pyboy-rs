@@ -12,63 +12,56 @@ use crate::{
 
 /// Newest execution runtime layout. Version 2 adds the halted clock's frozen
 /// reading. Version 3 adds the cycles a VRAM transfer still holds the CPU for
-/// and the LCD mode it last saw. Each is written only when its fields hold
-/// something a load could not rebuild, a halted clock for version 2 and a
-/// copy in progress or a halted CPU with a transfer active for version 3. So
-/// every other runtime keeps the version 1 bytes of 0.1.1 and old recordings
-/// still replay. The state's pyboy-rs section holds the version 3 fields
-/// too, and version 3 stays for recordings whose states have no section.
+/// and the LCD mode it last saw.
+///
+/// A save writes 2 or 3 only when a load could not rebuild those fields: for a
+/// halted clock, and for a copy in progress or an active transfer that last saw
+/// another LCD mode. Every other runtime keeps the version 1 bytes of 0.1.1, so
+/// old recordings still replay. The pyboy-rs section holds the version 3 fields
+/// too, but recordings whose states have no section need them here.
 pub const RUNTIME_FORMAT: u8 = 3;
 
-/// Newest layout of the pyboy-rs section, which every saved state carries
-/// after its format 15 bytes. Format 15 is PyBoy's layout, so what pyboy-rs
-/// emulates beyond PyBoy is saved here. The section is a header, then the
-/// payload:
+/// Newest layout of the pyboy-rs section, which follows the format 15 bytes and
+/// holds what pyboy-rs emulates beyond PyBoy. A header, then the payload:
 ///
 /// - the magic `PBRS`
 /// - the version, 2 bytes little endian
-/// - the first pyboy-rs release that reads this version, as major, minor
-///   and patch bytes, which a build that knows only older versions names
-///   when it refuses the state
+/// - the first pyboy-rs release that reads this version, as major, minor and
+///   patch bytes, which an older build names when it refuses the state
 /// - the payload length, 4 bytes little endian
 ///
-/// Version 1 holds a VRAM transfer's copy in progress: the cycles it still
-/// holds the CPU for, 8 bytes, and the LCD mode an HBlank transfer last
-/// saw, 1 byte, which is 0 when none runs.
+/// The payload fields, by the version that added them:
 ///
-/// Version 2 adds the cycles since TIMA last overflowed, 1 byte, 0 to 7,
-/// while its reload is due or in the 4 cycles after, and 0xFF otherwise.
+/// - 1: the cycles a VRAM transfer still holds the CPU for, 8 bytes, and the
+///   LCD mode an HBlank transfer last saw, 1 byte, 0 when none runs
+/// - 2: the cycles since TIMA overflowed, 1 byte, 0 to 7 while its reload is due
+///   or in the 4 cycles after, and 0xFF otherwise
+/// - 3: CPU flags, 1 byte, bit 0 for an EI whose IME the next instruction sets,
+///   bit 1 for a HALT that took the halt bug
+/// - 4: the ROM bank's bits above the 8 in the format 15 body, 1 byte. Only MBC5
+///   has one, bit 8, for banks 256 to 511
 ///
-/// Version 3 adds 1 byte of CPU flags: bit 0 for an EI whose IME the next
-/// instruction sets, bit 1 for a HALT that took the halt bug.
-///
-/// Version 4 adds the ROM bank's bits above the 8 that the format 15 body
-/// holds, 1 byte. Only MBC5 has one, bit 8, for banks 256 to 511.
-///
-/// A new field raises the version and goes after the fields before it. A
-/// load reads every version up to this one, and a state without the
-/// section, as PyBoy and pyboy-rs 0.1.9 and older save it, loads with every
-/// section field idle. A save writes the oldest version from 3 on that
-/// holds its fields (`Machine::section_version`), so a state that needs no
-/// field newer than 0.2.0 has is the bytes 0.2.0 saves and loads there.
+/// A new field raises the version and goes last. A load reads every version up
+/// to this one. A state without the section, from PyBoy or pyboy-rs 0.1.9 and
+/// older, loads with every section field idle. A save writes the oldest version
+/// from 3 on that holds its fields (`Machine::section_version`).
 pub const SECTION_VERSION: u16 = 4;
 
-/// The first pyboy-rs release that reads each section version, from version
-/// 1 on, never decreasing. The release workflow refuses to publish a version
-/// below the last (docs/RELEASING.md).
+/// The first pyboy-rs release that reads each section version, from 1 on, never
+/// decreasing. The release workflow refuses to publish below the last
+/// (docs/RELEASING.md).
 pub const SECTION_SINCE: [[u8; 3]; SECTION_VERSION as usize] =
     [[0, 2, 0], [0, 2, 0], [0, 2, 0], [0, 2, 1]];
 
 const SECTION_MAGIC: [u8; 4] = *b"PBRS";
 const SECTION_HEADER: usize = 13;
 
-/// The highest CPU clock a state may hold, about 777 emulated days. Releases
-/// before 0.1.6 refuse any state above it, and a long run there kept saving
-/// states past it.
+/// The highest CPU clock a loaded state keeps, about 777 emulated days. A load
+/// rebases a higher one, which releases before 0.1.6 could save but not load.
 pub const CLOCK_CAP: i64 = 1 << 48;
 
-/// A completed frame rebases the clocks once the CPU clock passes this, so a
-/// running machine and every state it saves stay at half the cap or less.
+/// A completed frame rebases the clocks once the CPU clock passes this, which
+/// keeps saved states well below the cap.
 pub const REBASE_ABOVE: i64 = 1 << 47;
 
 const CPU_EPOCH: i64 = 1 << 40;
@@ -80,9 +73,8 @@ fn epoch_delta(clock: i64, epoch: i64) -> i64 {
     (clock / epoch - 1).max(0) * epoch
 }
 
-/// The version and payload of the pyboy-rs section that follows a state's
-/// format 15 bytes, or nothing when no bytes follow them. Any other bytes
-/// there are refused, and so is a section whose length does not match.
+/// The version and payload of the pyboy-rs section, or `None` for no bytes.
+/// Anything but one whole section is refused.
 fn section_payload(section: &[u8]) -> Result<Option<(u16, &[u8])>, &'static str> {
     if section.is_empty() {
         return Ok(None);
@@ -102,8 +94,7 @@ fn section_payload(section: &[u8]) -> Result<Option<(u16, &[u8])>, &'static str>
     Ok(Some((version, payload)))
 }
 
-/// A VRAM transfer's copy in progress: the cycles it still holds the CPU
-/// for and the LCD mode it last saw.
+/// Section version 1 and runtime version 3.
 fn hdma_codec(c: &mut Codec, hdma: &mut Hdma) -> Result<(), &'static str> {
     c.int(&mut hdma.stall, 8)?;
     c.byte(&mut hdma.mode)?;
@@ -113,9 +104,8 @@ fn hdma_codec(c: &mut Codec, hdma: &mut Hdma) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The cycles since TIMA overflowed, while its reload is due or in the 4
-/// cycles after, when writes still act on it. An older overflow acts on
-/// nothing, so it is saved as 0xFF, like no overflow.
+/// Section version 2. An overflow 8 or more cycles old acts on nothing, so it is
+/// saved as 0xFF, like no overflow.
 fn timer_codec(c: &mut Codec, timer: &mut Timer) -> Result<(), &'static str> {
     let mut since = if timer.overflow + 8 > timer.last_cycles {
         (timer.last_cycles - timer.overflow) as u8
@@ -133,8 +123,7 @@ fn timer_codec(c: &mut Codec, timer: &mut Timer) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// An EI whose IME the next instruction sets, bit 0, and a HALT that took
-/// the halt bug, bit 1. The body's IME and halted fields are read first.
+/// Section version 3. The body's IME and halted fields must be read first.
 fn cpu_codec(c: &mut Codec, cpu: &mut Cpu) -> Result<(), &'static str> {
     let mut flags = u8::from(cpu.ime_pending) | u8::from(cpu.halt_bug) << 1;
     c.byte(&mut flags)?;
@@ -151,8 +140,7 @@ fn cpu_codec(c: &mut Codec, cpu: &mut Cpu) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// The ROM bank's bits above the 8 the format 15 body holds, which only
-/// MBC5 has. The body's low byte is read first.
+/// Section version 4. The body's low byte of the ROM bank must be read first.
 fn rom_bank_codec(c: &mut Codec, cart: &mut Cartridge) -> Result<(), &'static str> {
     let mut high = (cart.rombank_selected >> 8) as u8;
     c.byte(&mut high)?;
@@ -203,9 +191,8 @@ impl Codec {
         }
         Ok(())
     }
-    /// `value` in its low `width` bytes, little endian. A read fills the
-    /// bytes above with zeros, so a save refuses a value the width cannot
-    /// hold, which would load as another value.
+    /// `value` in its low `width` bytes, little endian. A read fills the bytes
+    /// above with zeros, so a save fails for a value the width cannot hold.
     pub fn int(&mut self, value: &mut i64, width: usize) -> Result<(), &'static str> {
         let mut bytes = value.to_le_bytes();
         if self.reading {
@@ -277,16 +264,13 @@ impl Codec {
 }
 
 impl Machine {
-    /// PyBoy format 15 state followed by the pyboy-rs section. See
-    /// `save_state_at`.
+    /// `save_state_at` with the current host time.
     pub fn save_state(&mut self) -> Result<Vec<u8>, &'static str> {
         self.save_state_at(now())
     }
 
-    /// PyBoy format 15 state followed by the pyboy-rs section, with `wall`
-    /// as the host time. Only a halted real-time clock that is not locked
-    /// depends on it: it is stored as the base that reads the frozen value at
-    /// that instant.
+    /// PyBoy format 15 state followed by the pyboy-rs section. Only a halted
+    /// real-time clock that is not locked depends on the host time `wall`.
     pub fn save_state_at(&mut self, wall: f64) -> Result<Vec<u8>, &'static str> {
         let mut codec = Codec::writer();
         self.codec(&mut codec, wall)?;
@@ -302,12 +286,10 @@ impl Machine {
         Ok(data)
     }
 
-    /// The format 15 bytes of a state for this machine's cartridge and
-    /// model, which are the bytes PyBoy would save. A state from PyBoy or
-    /// pyboy-rs 0.1.9 and older is all body. Two builds that emulate the
-    /// same way save the same body, so this is what to compare across
-    /// builds. The body is parsed in full, and what follows it must be a
-    /// pyboy-rs section of any version, whole.
+    /// The format 15 bytes of a state for this machine's cartridge and model,
+    /// which are what to compare across builds. A state from PyBoy or pyboy-rs
+    /// 0.1.9 and older is all body. Fails unless the body parses and nothing or
+    /// one whole pyboy-rs section, of any version, follows.
     pub fn state_body<'a>(&self, bytes: &'a [u8]) -> Result<&'a [u8], &'static str> {
         if bytes.len() > 2_000_000 {
             return Err("Save state is too large");
@@ -320,10 +302,9 @@ impl Machine {
         Ok(body)
     }
 
-    /// The section version a save writes: 4 for an MBC5 ROM bank above 255,
-    /// and 3, the newest that 0.2.0 reads, otherwise. Every other state then
-    /// stays the bytes 0.2.0 saves, so it loads there, and a recording from
-    /// 0.2.0 replays to the same checksums.
+    /// The section version a save writes: 4 for an MBC5 ROM bank above 255, else
+    /// 3, the newest 0.2.0 reads. Those states stay the bytes 0.2.0 saves, so
+    /// they load there and 0.2.0 recordings replay to the same checksums.
     pub fn section_version(&self) -> u16 {
         if self.mb.cartridge.rombank_selected > 255 {
             4
@@ -332,14 +313,11 @@ impl Machine {
         }
     }
 
-    /// The pyboy-rs section's payload in the layout of `version`. A save
-    /// writes `section_version`, and a load reads the version the section
-    /// names. Each version's fields follow those of the versions before it.
+    /// The pyboy-rs section's payload in the layout of `version`.
     fn section_codec(&mut self, c: &mut Codec, version: u16) -> Result<(), &'static str> {
         debug_assert!((1..=SECTION_VERSION).contains(&version));
-        // Version 1. The LCD mode a transfer last saw counts only while an
-        // HBlank transfer runs. It is saved as 0 otherwise, so a run and a
-        // reload of its state save the same section.
+        // The LCD mode counts only while an HBlank transfer runs. It is saved as
+        // 0 otherwise, so a run and a reload of its state save the same section.
         if c.reading {
             hdma_codec(c, &mut self.mb.hdma)?;
         } else {
@@ -361,8 +339,8 @@ impl Machine {
         Ok(())
     }
 
-    /// Load the pyboy-rs section after a state's format 15 bytes. Without
-    /// one, every section field keeps the idle value the caller set.
+    /// Load the pyboy-rs section. Fields it does not hold keep the idle values
+    /// the caller set.
     fn load_section(&mut self, section: &[u8]) -> Result<(), String> {
         let Some((version, payload)) = section_payload(section)? else {
             return Ok(());
@@ -383,9 +361,8 @@ impl Machine {
         Ok(())
     }
 
-    /// Runtime fields intentionally absent from the upstream hardware format.
-    /// A clock still settling after a load is settled first, at the current
-    /// reading, which is what the next frame would do.
+    /// Runtime fields that PyBoy's format does not hold. Settles a clock still
+    /// pending from a load first, as the next frame would.
     pub fn save_execution_runtime(&mut self) -> Result<Vec<u8>, &'static str> {
         if let Some(rtc) = &mut self.mb.cartridge.rtc {
             rtc.settle(rtc.clock(now()));
@@ -475,8 +452,7 @@ impl Machine {
             if c.reading {
                 rtc.stale_latch = false;
             }
-            // Version 1 has no frozen reading. A halted clock then stays
-            // pending from the state's base and freezes at its first use.
+            // Version 1 has no frozen reading, so a halted clock stays pending.
             if version >= 2 {
                 c.float(&mut rtc.frozen)?;
                 if c.reading {
@@ -495,21 +471,18 @@ impl Machine {
         Ok(())
     }
 
-    /// Load a state. See `load_state_at`.
+    /// `load_state_at` with the current host time.
     pub fn load_state(&mut self, bytes: &[u8]) -> Result<(), String> {
         self.load_state_at(bytes, now())
     }
 
-    /// Parse into a private copy so malformed states cannot partially mutate a machine.
+    /// Load a state. A malformed one fails and leaves the machine unchanged.
     ///
     /// The format holds the clock's base, halt and carry but not the latched
     /// registers, the latch command or the clock lock. The lock stays this
-    /// machine's own. The latch is rebuilt from the loaded clock: the latched
-    /// registers are what a latch at load time would hold, and the latch
-    /// command is cleared, so a game's next write of 1 latches. One state
-    /// therefore loads to the same clock on any machine with the same clock
-    /// reading. A halted clock freezes at the loaded base's reading, using
-    /// `wall` as the host time when the clock is not locked.
+    /// machine's own, the latch is rebuilt from the loaded clock, and the latch
+    /// command is cleared, so a game's next write of 1 latches. `wall` is the
+    /// host time in seconds, used when the clock is not locked.
     pub fn load_state_at(&mut self, bytes: &[u8], wall: f64) -> Result<(), String> {
         if bytes.len() > 2_000_000 {
             return Err("Save state is too large".into());
@@ -517,9 +490,7 @@ impl Machine {
         let mut candidate = self.clone();
         let mut codec = Codec::reader(bytes);
         candidate.codec(&mut codec, wall)?;
-        // The section fields idle, for a state without the section: no copy
-        // in progress, which an execution runtime record may still restore,
-        // no TIMA reload due, and no EI delay or halt bug.
+        // Idle values, for section fields the state does not hold.
         let hdma = &mut candidate.mb.hdma;
         hdma.stall = 0;
         hdma.mode = candidate.mb.lcd.stat & 3;
@@ -529,9 +500,8 @@ impl Machine {
         candidate.load_section(&bytes[codec.position..])?;
         let hdma = &mut candidate.mb.hdma;
         hdma.busy = hdma.active || hdma.stall != 0;
-        // Only a state the cap used to refuse is rebased here. Any other
-        // state loads exactly as saved, and its first completed frame
-        // rebases it as the saving machine would have.
+        // Any state within the cap loads exactly as saved, and its first completed
+        // frame rebases it as the saving machine would have.
         if candidate.cpu.cycles > CLOCK_CAP {
             candidate.rebase_clocks();
         }
@@ -544,20 +514,15 @@ impl Machine {
         Ok(())
     }
 
-    /// Move every absolute clock back by whole epochs, keeping all progress.
+    /// Move every absolute clock back by whole epochs. Emulation continues
+    /// unchanged, except that later float sample deadlines round on a finer grid,
+    /// which can move an audio sample by a cycle.
     ///
-    /// The clocks counted in CPU cycles move by one delta. The sound clocks
-    /// count at half that rate in double speed, so they move by their own
-    /// delta. Both deltas are multiples of 2^39, so every difference between
-    /// clocks of one kind and every phase below 2^39 stays the same, and the
-    /// float sound deadlines move exactly. The frame-local LCD clock and the
-    /// timer, serial and sound countdowns are relative and do not move. The
-    /// APU divider is only read modulo 8, so it is reduced modulo 8, which
-    /// keeps it under the CPU clock however often a run rebases. Emulation
-    /// after a rebase is the same as before it. Only the float sample
-    /// deadlines round on a finer grid at the smaller magnitude, which can
-    /// move an audio sample by a cycle when cycles per sample is not a
-    /// short binary fraction.
+    /// The sound clocks count at half the CPU rate in double speed, so they move
+    /// by their own delta. Both deltas are multiples of 2^39, which keeps every
+    /// phase and moves the float deadlines exactly. Countdowns and the LCD clock
+    /// are relative and stay. The APU divider is only read modulo 8, and reducing
+    /// it keeps it under the CPU clock, as `validate_state` requires.
     pub fn rebase_clocks(&mut self) {
         let mb = &mut self.mb;
         let lowest = [
@@ -579,10 +544,10 @@ impl Machine {
             &mut mb.timer.last_cycles,
             &mut mb.serial.last_cycles,
             &mut mb.serial.clock,
-            // A finished transfer leaves the target at MAX_CYCLES, which is
-            // only ever compared with the serial clock, so it moves too.
+            // MAX_CYCLES when no transfer runs, but only ever compared with the
+            // serial clock, so it moves too.
             &mut mb.serial.clock_target,
-            // NO_OVERFLOW stays where it is.
+            // The saturating subtraction keeps NO_OVERFLOW.
             &mut mb.timer.overflow,
         ] {
             *clock = clock.saturating_sub(delta);
@@ -599,8 +564,8 @@ impl Machine {
     }
 
     fn codec(&mut self, c: &mut Codec, wall: f64) -> Result<(), &'static str> {
-        // A save stores the channel timers as of now, and a load replaces
-        // them, so no lag may outlive this.
+        // A save stores the channel timers and a load replaces them, so no lag
+        // may outlive this.
         self.mb.sound.settle_channels();
         let mut version = 15;
         c.byte(&mut version)?;
@@ -617,8 +582,8 @@ impl Machine {
             return Err("Save state hardware mode differs from this machine");
         }
         if cgb {
-            // PyBoy keeps HDMA1 to HDMA4 at the next block to copy, as the
-            // counters here are, and HDMA5 as it reads.
+            // PyBoy keeps HDMA1 to HDMA4 at the next block to copy, and HDMA5 as
+            // it reads.
             let hdma = &mut mb.hdma;
             let mut regs = [
                 (hdma.src >> 8) as u8,
@@ -788,8 +753,8 @@ impl Machine {
     }
 
     fn codec_cartridge(c: &mut Codec, cart: &mut Cartridge, wall: f64) -> Result<(), &'static str> {
-        // The ROM bank's low 8 bits, as PyBoy saves them. MBC5 bit 8 is in
-        // the pyboy-rs section, which is read after this.
+        // PyBoy saves the low 8 bits. MBC5 bit 8 is in the pyboy-rs section,
+        // which is read after this.
         let mut rombank_low = cart.rombank_selected & 0xff;
         c.size(&mut rombank_low, 1)?;
         if c.reading {
@@ -810,9 +775,8 @@ impl Machine {
                 if halt > 1 || day_carry > 1 {
                     return Err("Invalid real-time clock flags in save state");
                 }
-                // The state has no latch. It is rebuilt from the loaded clock
-                // now and again at the first use, so applying a lock right
-                // after loading gives the same latch as loading under it.
+                // The state has no latch. It is rebuilt here and again at the first
+                // use, so a lock applied right after loading gives the same latch.
                 rtc.restore(timezero, halt != 0, day_carry != 0);
                 rtc.latch = rtc.latch_values(at);
                 rtc.latch_enabled = false;
@@ -823,14 +787,8 @@ impl Machine {
             c.byte(&mut cart.bank_select_register1)?;
             c.byte(&mut cart.bank_select_register2)?;
             if c.reading {
-                // Format 15 has no field for the bank at 0x0000. It follows
-                // from the mode and the high bank register, as a write to
-                // either sets it.
-                cart.rombank_selected_low = if cart.memorymodel == 1 {
-                    (usize::from(cart.bank_select_register2) << 5) % cart.rom_count()
-                } else {
-                    0
-                };
+                // Format 15 has no field for the bank at 0x0000.
+                cart.rombank_selected_low = cart.mbc1_low_bank();
             }
         }
         if c.reading {
@@ -876,9 +834,9 @@ impl Machine {
         let mb = &self.mb;
         let lcd = &mb.lcd;
         let sound = &mb.sound;
-        // The LCD positions pyboy-rs and PyBoy 2.7.0 write. With the LCD off
-        // or a restart pending, LY is 0 in mode 0, and PyBoy keeps any next
-        // mode. Any other position can end a line past the 144 visible ones.
+        // The LCD positions pyboy-rs and PyBoy 2.7.0 write. With the LCD off or a
+        // restart pending, PyBoy keeps any next mode. Any other position can end a
+        // line past the 144 visible ones.
         let ly = lcd.ly;
         let reached = if lcd.lcdc & 128 == 0 || lcd.reset {
             lcd.stat & 3 == 0 && ly == 0 && lcd.next_stat_mode <= 3
@@ -895,8 +853,8 @@ impl Machine {
         if !reached {
             return Err("Invalid LCD position");
         }
-        // MBC5 selects bank value % banks, so a state never holds a bank past
-        // the RAM it keeps. The load maps the other controllers' banks.
+        // MBC5 selects value % banks, so it never saves a bank past its RAM. A load
+        // fixes the bank for no MBC and MBC3, and MBC1 and MBC2 never use it.
         let cart = &mb.cartridge;
         if cart.controller == Controller::Mbc5 && cart.rambank_selected >= cart.ram_count {
             return Err("Invalid cartridge RAM bank");

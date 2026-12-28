@@ -8,9 +8,8 @@ description = "Native Rust translation of PyBoy emulator components"
 
 [features]
 profile = []
-# Test machinery. Adds `Motherboard::instruction_cache`, a switch that runs
-# every instruction through the fetch path instead of the decoded ROM, for the
-# tests that run both side by side. Builds for use leave it off.
+# For tests only. Adds `Motherboard::instruction_cache`, a switch for the decoded ROM and the
+# skipping of LCD mode changes and countdown turns, and counters of what was skipped.
 instruction-cache-switch = []
 
 [lints]

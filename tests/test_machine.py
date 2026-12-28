@@ -4,12 +4,11 @@ import io
 import pytest
 from pyboy import PyBoy
 from pyboy_rs import Machine
-from conftest import ROOT
+from conftest import ROOT, fix_checksum
 
 DEMO = ROOT / "reference/pyboy-2.7.0/pyboy/default_rom.gb"
 
-# IO registers on every model, on CGB hardware, and only in CGB mode. The rest
-# of the IO page is unmapped.
+# IO registers on every model, on CGB hardware, and only in CGB mode.
 MAPPED = {0xff00, 0xff01, 0xff02, 0xff04, 0xff05, 0xff06, 0xff07, 0xff0f, *range(0xff10, 0xff4c)}
 CGB_HARDWARE = {0xff4f, 0xff68, 0xff6a, 0xff72, 0xff73, 0xff75, 0xff76, 0xff77}
 CGB_MODE = {0xff4d, 0xff55, 0xff56, 0xff69, 0xff6b, 0xff6c, 0xff70, 0xff74}
@@ -22,14 +21,14 @@ def demo_rom(color):
     rom = bytearray(DEMO.read_bytes())
     if color:
         rom[0x143] = 128
-        rom[0x14d] = (-sum(rom[0x134:0x14d]) - 25) & 255
+        fix_checksum(rom)
     return rom
 
 
 def hardware_read(address, upstream, cgb, cgb_mode):
-    """What pyboy-rs reads where PyBoy 2.7.0 reads `upstream`, by the IO read
-    divergences in docs/compatibility.md. None for the OAM DMA source and the
-    boot ROM switch, where PyBoy keeps no written value to compare with."""
+    """What pyboy-rs reads where PyBoy 2.7.0 reads `upstream` (docs/compatibility.md).
+
+    None for the OAM DMA source and the boot ROM switch, whose written value PyBoy does not keep."""
     if not 0xff00 <= address < 0xff80:
         return upstream
     if address in (0xff46, 0xff50):
@@ -41,10 +40,8 @@ def hardware_read(address, upstream, cgb, cgb_mode):
     return upstream | UNUSED_BITS.get(address, 0)
 
 
-# The boot ROM keeps the LCD off for its first frames, where no LCD timing
-# can reach the CPU, so these match PyBoy 2.7.0 exactly. Later the boot ROM
-# polls LY, which pyboy-rs reads as on hardware, a few cycles ahead of PyBoy
-# (docs/compatibility.md), and the runs split.
+# Frames that match PyBoy 2.7.0 exactly. Later the boot ROM polls LY, which pyboy-rs reads a few
+# cycles ahead of PyBoy (docs/compatibility.md), and the runs split.
 LCD_OFF_FRAMES = 5
 READ_ADDRESSES = list(range(0xc000, 0xe000)) + list(range(0xff00, 0x10000))
 
@@ -57,8 +54,6 @@ def test_demo_frames(cgb, color_cartridge, render, sound, digests):
     reference = PyBoy(io.BytesIO(data), window="null", cgb=cgb)
     reference.set_emulation_speed(0)
     native = Machine(bytes(data), cgb=cgb)
-    # Every frame's registers, screen and audio, and every 30th frame's RAM
-    # and IO reads, go into one running digest.
     trail = hashlib.sha256()
     try:
         for frame in range(150):

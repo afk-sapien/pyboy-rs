@@ -1,11 +1,4 @@
-"""tools/icount.py reads Cachegrind totals and holds a change to its limit.
-
-The counting itself needs Valgrind and ROMs CI does not have, so these tests
-cover the parts that run without them: reading a Cachegrind output file and
-comparing two results. compare must fail a cell whose instruction count rises
-past the limit, pass a smaller rise or a fall, and refuse two results that ran
-other Valgrind versions, inputs or frame counts.
-"""
+"""The parts of tools/icount.py that run without Valgrind and ROMs, which CI does not have."""
 
 import ast
 import importlib.util

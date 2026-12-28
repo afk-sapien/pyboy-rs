@@ -1,10 +1,4 @@
-"""tools/pgo_play.py --scan refuses a profile that holds ROM or state data.
-
-tools/pgo.sh record runs the scan before it writes a recorded profile to pgo/.
-It must refuse a profile that holds a stretch of ROM code or of saved RAM. It
-must pass a small counter followed by zero counters, which in the 0.1.9 records
-matched a block of two small bytes in the zero fill of a save state.
-"""
+"""tools/pgo_play.py --scan refuses a profile that holds ROM or state data."""
 
 import struct
 import subprocess
@@ -53,7 +47,7 @@ def test_the_committed_profile_holds_no_demo_data(tmp_path, demo_state):
 @pytest.mark.parametrize("value", [778, 13352])
 def test_a_small_counter_and_zero_counters_pass(tmp_path, value):
     # 778 or 13352 and three zero counters are the same 32 bytes as 0a 03 or
-    # 28 34 followed by 30 zero bytes. The rule before 0.1.9 refused them.
+    # 28 34 in the zero fill of a save state.
     block = struct.pack("<4Q", value, 0, 0, 0)
     assert len(set(block)) == 3
     state = tmp_path / "fill.state"
@@ -71,8 +65,7 @@ def test_rom_code_in_a_profile_is_refused(tmp_path, start, size):
 
 @pytest.mark.parametrize("offset, size", [(0, 32), (5, 64)])
 def test_saved_video_ram_in_a_profile_is_refused(tmp_path, demo_state, offset, size):
-    # The first aligned block of the state inside its video RAM, then a
-    # stretch off the block grid.
+    # An aligned block, then a stretch off the block grid.
     path, state, vram = demo_state
     start = -(-vram // 32) * 32 + offset
     piece = state[start:start + size]

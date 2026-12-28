@@ -4,22 +4,16 @@
 #   tools/pgo.sh record [--frames N] --rom GAME STATE... [--rom GAME STATE...]
 #   tools/pgo.sh check
 #
-# record builds an instrumented wheel the way the Wheels workflow builds the
-# Linux x86_64 wheel (same maturin, toolchain and target), installs it in a
-# scratch virtual environment and plays tools/pgo_play.py on it from the given
-# ROMs and save states. It merges the counts into pgo/linux-x86_64.profdata and
-# writes pgo/profile.txt with the toolchain and a fingerprint of the source the
-# profile was recorded from. Commit both files. ROMs and states stay local: the
-# profile holds function names and counters only, and record checks that no
-# 64-byte stretch of ROM or state data appears in it (tools/pgo_play.py --scan).
-# Two records from the same source, ROMs and states write the same profile byte
-# for byte, so a profile only changes when what it measures does.
+# record plays tools/pgo_play.py on an instrumented wheel from the given ROMs and
+# save states (N frames per state, default 9000). It writes
+# pgo/linux-x86_64.profdata, and pgo/profile.txt with the toolchain and a source
+# fingerprint. Commit both. It refuses a profile that holds ROM or state data
+# (tools/pgo_play.py --scan). The same source, ROMs and states give the same
+# profile byte for byte.
 #
-# check compares that fingerprint and the workspace version with HEAD. It exits
-# 1 if the Rust source, a manifest, Cargo.lock or the version changed since the
-# profile was recorded. A stale profile is still safe to build with: changed
-# functions lose their profile and are optimized as without PGO. The Wheels
-# workflow fails a tag build on a stale profile and only warns otherwise.
+# check exits 1 if the Rust source, a manifest, Cargo.lock or the version at HEAD
+# changed since the profile was recorded. A stale profile is safe to build with
+# but loses speed. The Wheels workflow fails a tag build on one.
 #
 # Environment:
 #   PGO_TOOLCHAIN     toolchain to record with (default: the one in pgo/profile.txt)
@@ -34,8 +28,7 @@ root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 target=x86_64-unknown-linux-gnu
 manifest=pgo/profile.txt
-# Everything that changes the compiled wheel. A change to tests, examples, docs
-# or the Python package does not make the profile stale.
+# Everything that changes the compiled code. Any change here makes the profile stale.
 sources="Cargo.toml Cargo.lock crates/pyboy-core/Cargo.toml crates/pyboy-core/src crates/pyboy-python/Cargo.toml crates/pyboy-python/src"
 
 die() {
@@ -124,8 +117,7 @@ record() {
   rm -rf "$work/raw" "$work/wheel" "$work/venv"
   mkdir -p "$work/raw" "$work/wheel"
   echo "== building an instrumented wheel with Rust $toolchain in $work"
-  # The instrumented wheel is linked without a build ID. The profile would
-  # store it, and it changes with the work directory.
+  # No build ID: the profile would store it, and it changes with the work directory.
   # shellcheck disable=SC2086
   ${PGO_BUILD_PREFIX:-} env RUSTUP_TOOLCHAIN="$toolchain" \
     RUSTFLAGS="-Cprofile-generate=$work/raw -Clink-arg=-Wl,--build-id=none" \
@@ -144,9 +136,8 @@ record() {
   echo "== merging"
   local out=${PGO_OUT:-pgo}
   mkdir -p "$out"
-  # pyo3 sets up each Python class from a HashMap whose order changes with each
-  # process, so the counters of that one function differ between records. It
-  # runs once per class at import and is left out of the profile.
+  # pyo3 sets up each Python class from a HashMap whose order changes with each process, so this
+  # function's counters differ between records. It runs once per class at import.
   "$profdata" merge --no-function='create_type_object5inner$' -o "$work/merged.profdata" "$work"/raw/*.profraw
   local files=() roms=0
   for arg in "$@"

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 use pyboy_core::{cpu, interaction, serial, timer};
-use pyo3::exceptions::{PyKeyError, PyRuntimeError, PyValueError};
+use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use std::collections::BTreeMap;
@@ -145,12 +145,7 @@ impl Cpu {
             return Err(PyValueError::new_err("Cycle counter is exhausted"));
         }
         py.detach(|| self.inner.tick(&mut self.bus, cycles))
-            .map_err(|err| {
-                PyRuntimeError::new_err(format!(
-                    "CPU made no progress at {:#06x}, opcode {:#04x}",
-                    err.pc, err.opcode
-                ))
-            })
+            .map_err(crate::emulator::no_progress)
     }
 
     fn check_interrupts(&mut self) -> bool {

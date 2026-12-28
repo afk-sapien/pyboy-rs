@@ -11,19 +11,14 @@ WORK is the folder that build_rivals.sh filled. OUT gets:
   raw.txt          one line per trial, in the order run, with the load average
   summary.md       median and best frames per second for each cell
 
-A cell is one emulator, one game and one picture mode. Every cell starts
-from power-on with no input and runs the same number of frames. "no picture"
-draws nothing. "picture" draws every frame into memory. No emulator outputs
-sound samples. Each process times only its own run loop, not loading.
+A cell is one emulator, one game and one picture mode, run from power-on with
+no input. "picture" draws every frame into memory. No emulator outputs sound
+samples. Each process times only its own run loop, not loading.
 
-Trials are interleaved: each round runs every cell once, and each round
-starts one cell later than the round before. Before each trial the script
-waits until no test or benchmark job matching --busy is running and the
-one-minute load average is below --max-load. If it had to wait, the machine
-must then stay clear for --settle seconds (default 120), so a trial does not
-start in a short gap between another tool's jobs. Each trial runs at nice 10,
-pinned to one logical CPU with taskset. The ROMs are copied to WORK/roms and
-save files there are deleted before each trial, so every trial starts alike.
+Each round runs every cell once, starting one cell later than the last round.
+A trial waits until no process matches --busy and the one-minute load average
+is below --max-load. If it had to wait, the machine must then stay clear for
+--settle seconds. Trials run at nice 10, pinned to the logical CPU --cpu.
 """
 
 import argparse
@@ -86,7 +81,7 @@ def command(name, work, game, rom, frames, picture):
 
 
 def parse(name, output):
-    """Return (frames, seconds) from one run's output."""
+    """Return (frames, seconds)."""
     if name == "mgba":
         line = output.strip().splitlines()[-1]
         _code, frames, micros, _renderer = line.split(",")
@@ -103,7 +98,7 @@ def load_average():
 
 
 def wait_clear(busy, max_load, settle):
-    """Return once the machine is clear. After a busy spell, it must stay clear for settle seconds."""
+    """Wait for a clear machine. After a busy spell it must stay clear for settle seconds."""
     waited = False
     clear_since = None
     while True:
@@ -255,7 +250,7 @@ def main():
                 load = load_average()
                 run_env = env
                 if name == "mgba":
-                    # Keep any mGBA settings of the user out of the run.
+                    # Keep the user's mGBA settings out of the run.
                     run_env = dict(env, HOME=str(mgba_home), XDG_CONFIG_HOME=str(mgba_home))
                 done = subprocess.run(
                     ["nice", "-n", "10", "taskset", "-c", str(args.cpu), *cmd],

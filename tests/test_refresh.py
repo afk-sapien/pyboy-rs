@@ -5,18 +5,13 @@ import random
 
 import pytest
 from pyboy_rs import PyBoy
+from conftest import saved_state
 from test_machine import DEMO
 
 
 def assert_current(emulator, label=None):
     assert bytes(emulator.screen.raw_buffer) == emulator._machine.screen(), label
     assert bytes(emulator.sound.raw_buffer) == emulator._machine.audio_buffer(), label
-
-
-def state(emulator):
-    stream = io.BytesIO()
-    emulator.save_state(stream)
-    return stream.getvalue()
 
 
 @pytest.mark.parametrize("cgb", [False, True])
@@ -29,11 +24,10 @@ def test_buffers_equal_the_machine_after_every_tick(cgb):
         for step in range(300):
             action = rng.random()
             if action < 0.05:
-                # Switching the LCD off blanks the screen at the end of a frame,
-                # whether that frame renders or not.
+                # Switching the LCD off blanks the screen at frame end, rendered or not.
                 emulator.memory[0xff40] = emulator.memory[0xff40] ^ 0x80
             elif action < 0.1:
-                saved.append(state(emulator))
+                saved.append(saved_state(emulator))
             elif action < 0.15 and saved:
                 emulator.load_state(io.BytesIO(rng.choice(saved)))
                 assert_current(emulator, ("load", step))
@@ -64,8 +58,7 @@ def test_the_tick_after_one_a_hook_aborted_copies_what_it_wrote():
         emulator.tick(120)
 
         def fail(_):
-            # The demo spins on this address all frame, so this stops the CPU
-            # with some lines drawn and some samples written.
+            # The demo spins on this address, so this stops with some lines drawn and samples written.
             if 20 <= emulator.memory[0xff44] <= 120 and emulator._machine.audio_head:
                 raise LookupError("stop mid-frame")
 
@@ -85,7 +78,7 @@ def test_load_state_copies_both_buffers():
             e.set_emulation_speed(0)
         other.tick(200)
         emulator.tick(50, render=False, sound=False)
-        emulator.load_state(io.BytesIO(state(other)))
+        emulator.load_state(io.BytesIO(saved_state(other)))
         assert bytes(emulator.screen.raw_buffer) == bytes(other.screen.raw_buffer)
         assert bytes(emulator.sound.raw_buffer) == bytes(other.sound.raw_buffer)
         emulator.tick(1, render=False, sound=False)

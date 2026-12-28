@@ -3,19 +3,26 @@ import io
 
 import pytest
 from pyboy_rs import PyBoy
+from pyboy_rs.execution import BUTTONS
+from conftest import fix_checksum, saved_state
 from test_machine import DEMO
 
 
-def machine():
-    emulator = PyBoy(DEMO)
+def machine(cgb=False):
+    emulator = PyBoy(DEMO, cgb=cgb)
     emulator.set_emulation_speed(0)
     return emulator
 
 
-def hardware(emulator):
-    stream = io.BytesIO()
-    emulator.save_state(stream)
-    return stream.getvalue()
+def play_steps(emulator, steps, render, sound):
+    """What run_sequence does, one frame at a time."""
+    for buttons, frames in steps:
+        for button in BUTTONS:
+            emulator.button_release(button)
+        for button in buttons:
+            emulator.button_press(button)
+        for _ in range(frames):
+            emulator.tick(1, render=render, sound=sound)
 
 
 @pytest.mark.parametrize('render,sound', [(False, False), (True, False), (True, True)])
@@ -35,14 +42,8 @@ def test_sequences_match_manual_controller_and_resume(render, sound):
             seq.tick()
         assert seq.run_sequence(100, render=render, sound=sound)['frames'] == 7
         assert resumed.run_sequence(100, render=render, sound=sound)['completed']
-        for buttons, frames in steps:
-            for button in ('up', 'down', 'right', 'left', 'a', 'b', 'select', 'start'):
-                manual.button_release(button)
-            for button in buttons:
-                manual.button_press(button)
-            for _ in range(frames):
-                manual.tick(1, render=render, sound=sound)
-        assert hardware(seq) == hardware(manual) == hardware(resumed)
+        play_steps(manual, steps, render, sound)
+        assert saved_state(seq) == saved_state(manual) == saved_state(resumed)
         assert seq.execution_checkpoint() == resumed.execution_checkpoint()
 
 
@@ -217,7 +218,7 @@ def test_bad_runtime_and_overlay_do_not_partially_restore():
 
 def test_reentrant_cancellation_and_raw_load_are_rejected():
     with machine() as emulator:
-        saved = hardware(emulator)
+        saved = saved_state(emulator)
         emulator.start_sequence([((), 2)])
         with pytest.raises(RuntimeError):
             emulator.load_state(io.BytesIO(saved))
@@ -234,9 +235,7 @@ def test_reentrant_cancellation_and_raw_load_are_rejected():
 
 
 def test_cgb_checkpoint_and_replay_preserve_render_transitions():
-    with PyBoy(DEMO, cgb=True) as first, PyBoy(DEMO, cgb=True) as second:
-        for emulator in (first, second):
-            emulator.set_emulation_speed(0)
+    with machine(cgb=True) as first, machine(cgb=True) as second:
         first.tick(90)
         first.start_recording()
         first.tick(4, render=False, sound=False)
@@ -253,7 +252,7 @@ def test_live_rtc_recording_fails_explicitly():
     rom = bytearray(DEMO.read_bytes())
     rom[0x147] = 0x10
     rom[0x149] = 3
-    rom[0x14d] = (-sum(rom[0x134:0x14d]) - 25) & 255
+    fix_checksum(rom)
     with PyBoy(io.BytesIO(rom)) as emulator:
         with pytest.raises(ValueError, match='wall clock'):
             emulator.start_recording()
@@ -291,8 +290,7 @@ def test_checkpoint_transfers_hook_instruction_and_preserves_callbacks():
 
 
 def test_a_recording_from_before_the_state_section_replays(monkeypatch):
-    """pyboy-rs 0.1.9 and older saved format 15 alone and hashed it, as
-    recorded here with the section cut from every state and checksum."""
+    """pyboy-rs 0.1.9 and older saved and hashed format 15 alone."""
     import hashlib
     from pyboy_rs import diagnostics, execution
     with machine() as first, machine() as second:
@@ -316,7 +314,7 @@ def test_a_recording_from_before_the_state_section_replays(monkeypatch):
         assert second.execution_checkpoint()['state'] == first.execution_checkpoint()['state']
         # A checkpoint hashed with the section does not match a legacy replay.
         broken = deepcopy(recording)
-        broken['checkpoints'][0]['state_sha256'] = hashlib.sha256(hardware(first)).hexdigest()
+        broken['checkpoints'][0]['state_sha256'] = hashlib.sha256(saved_state(first)).hexdigest()
         with pytest.raises(Exception, match='diverged'):
             second.replay(broken)
 

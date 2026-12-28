@@ -3,12 +3,10 @@
 #
 # Usage: tools/emulator_speed/build_rivals.sh WORK [PYTHON]
 #
-# WORK gets src/ (pinned sources), build/ (binaries) and one virtual
-# environment per Python package. PYTHON makes those environments (default
-# python3). JOBS sets build parallelism (default 4). Each source is checked
-# against a pinned commit or sha256 before it is built. Each emulator is built
-# with its own release settings. Only the GUI frontends and optional mGBA
-# libraries are turned off.
+# WORK gets src/ (pinned sources), build/ (binaries) and the virtual environments.
+# PYTHON makes those environments (default python3).
+# JOBS in the environment sets build parallelism (default 4).
+# Emulators use their own release settings, minus GUI frontends and optional mGBA libraries.
 set -eu
 
 [ $# -ge 1 ] || { echo "usage: build_rivals.sh WORK [PYTHON]" >&2; exit 2; }
@@ -50,15 +48,14 @@ if [ ! -x "$SRC/rgbds/rgbasm" ]; then
     tar -xJf "$SRC/rgbds/rgbds.tar.xz" -C "$SRC/rgbds"
 fi
 
-# SameBoy: CONF=release adds -O3 -ffast-math -flto. The library target is
-# built directly because the lib target also generates headers with cppp.
+# The library file is named directly because the lib target also generates headers with cppp.
 make -C "$SRC/sameboy" -j"$JOBS" CONF=release CC=gcc RGBDS="$SRC/rgbds/" \
     build/bin/BootROMs/dmg_boot.bin build/bin/BootROMs/cgb_boot.bin build/lib/libsameboy.a
 gcc -O3 -std=gnu11 -I"$SRC/sameboy" "$HERE/sameboy_speed.c" \
     "$SRC/sameboy/build/lib/libsameboy.a" -lm -o "$OUT/sameboy_speed"
 cp "$SRC/sameboy/build/bin/BootROMs/dmg_boot.bin" "$SRC/sameboy/build/bin/BootROMs/cgb_boot.bin" "$OUT/"
 
-# mGBA: Release build of its own benchmark tool, mgba-perf.
+# mgba-perf is mGBA's own benchmark tool.
 cmake -S "$SRC/mgba" -B "$OUT/mgba" -DCMAKE_BUILD_TYPE=Release -DBUILD_PERF=ON \
     -DBUILD_QT=OFF -DBUILD_SDL=OFF -DBUILD_GL=OFF -DBUILD_GLES2=OFF -DBUILD_GLES3=OFF \
     -DUSE_EPOXY=OFF -DUSE_FFMPEG=OFF -DUSE_LUA=OFF -DENABLE_SCRIPTING=OFF \
@@ -74,7 +71,6 @@ g++ -O2 -fomit-frame-pointer -fno-exceptions -fno-rtti -std=c++11 -DHAVE_STDINT_
     -I"$SRC/gambatte-core/libgambatte/include" "$HERE/gambatte_speed.cpp" \
     "$SRC/gambatte-core/libgambatte/libgambatte.a" -lz -o "$OUT/gambatte_speed"
 
-# PyBoy 2.9.0 from PyPI and the published pyboy-rs 0.1.9 Linux wheel.
 if [ ! -x "$WORK/venv-pyboy/bin/python" ]; then
     "$PYTHON" -m venv "$WORK/venv-pyboy"
     "$WORK/venv-pyboy/bin/python" -m pip install --quiet pyboy==2.9.0

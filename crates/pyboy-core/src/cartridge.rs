@@ -11,18 +11,15 @@ pub enum Controller {
     Mbc5,
 }
 
-/// Seconds of emulated time in one frame: 70224 cycles at 4194304 Hz. The
-/// ratio 4389 / 262144 is exact in binary floating point.
+/// Seconds in one frame: 70224 cycles at 4194304 Hz, exact in binary floating point.
 pub const FRAME_SECONDS: f64 = 4389.0 / 262144.0;
 
 /// Size of a PyBoy 2.7.0 `.rtc` file: little-endian `f64` base timestamp,
 /// halt byte, day-carry byte.
 pub const RTC_FILE_LEN: usize = 10;
 
-/// Deterministic clock that replaces the wall clock for one cartridge.
-///
-/// Time read by the cartridge is `base + offset` plus, when `follow_frames` is
-/// set, `frames * FRAME_SECONDS`. It never consults the host.
+/// Deterministic clock that replaces the host clock for one cartridge. It reads
+/// `base + offset`, plus `frames * FRAME_SECONDS` when `follow_frames` is set.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClockLock {
     pub base: f64,
@@ -31,14 +28,12 @@ pub struct ClockLock {
     pub follow_frames: bool,
 }
 
-/// Largest magnitude, in seconds, a locked clock may reach. Anything beyond
-/// this (about 31 million years) is rejected so sums can never overflow to
-/// infinity or NaN and poison exported state.
+/// Largest magnitude, in seconds, a locked clock may reach, so sums never
+/// overflow to infinity or NaN in exported state.
 pub const CLOCK_LIMIT: f64 = 1e15;
 
 impl ClockLock {
-    /// Build a lock, rejecting fields whose resulting reading is not finite or
-    /// is outside `CLOCK_LIMIT`.
+    /// Build a lock. Fails as `validate` does.
     pub fn new(
         base: f64,
         offset: f64,
@@ -55,8 +50,7 @@ impl ClockLock {
         Ok(lock)
     }
 
-    /// Check that every field and the resulting clock reading are finite and
-    /// within `CLOCK_LIMIT`.
+    /// Fails unless base, offset and reading are finite and within `CLOCK_LIMIT`.
     pub fn validate(&self) -> Result<(), &'static str> {
         let in_range = |value: f64| value.is_finite() && value.abs() <= CLOCK_LIMIT;
         if in_range(self.base) && in_range(self.offset) && in_range(self.now()) {
@@ -66,8 +60,8 @@ impl ClockLock {
         }
     }
 
-    /// Add `seconds` to the offset. Fails, leaving the lock unchanged, when
-    /// `seconds` is not finite and non-negative or the result is out of range.
+    /// Add `seconds` to the offset. Fails, leaving the lock unchanged, when it
+    /// is negative or not finite, or the result is out of range.
     pub fn advance(&mut self, seconds: f64) -> Result<(), &'static str> {
         if !seconds.is_finite() || seconds < 0.0 {
             return Err("Advance must be finite and not negative");
@@ -105,26 +99,18 @@ pub struct RtcRegisters {
     pub day_carry: bool,
 }
 
-/// Seconds in one day.
 const DAY: f64 = 86400.0;
 
-/// MBC3 real-time clock.
+/// MBC3 real-time clock. Running, it reads `now - timezero` seconds. Halted
+/// (register 0x0C bit 6), it reads `frozen` and ignores `timezero`.
 ///
-/// While running, the clock reads `now - timezero` seconds. While halted
-/// (register 0x0C bit 6) it reads `frozen` and `timezero` is not used.
-/// Every serialized form (the `.rtc` file and save states) stores a single
-/// base timestamp, so a halted clock is written as the base that reads the
-/// frozen value at the instant of writing: `now - frozen`.
+/// The `.rtc` file and save states hold one base timestamp, so a halted clock
+/// is written as `now - frozen`. PyBoy 2.7.0 ignores halt and lets it run on.
 ///
-/// Loading a halted clock from a base does not freeze it at once. It stays
-/// `pending`: `timezero` holds the loaded base, the clock reads
-/// `now - timezero` and lock changes move it as they move a running clock.
-/// The first use (a game access, a register or halt change, or the start of
-/// the next frame) freezes it at that reading. So loading a state and then
-/// applying the lock it was saved with restores the frozen value exactly, in
-/// either order, and writing a pending clock back gives the loaded base.
-/// PyBoy 2.7.0 (which ignores halt) reads such a base as the same value at
-/// load and then lets it run.
+/// A halted clock loaded from a base stays `pending` and reads
+/// `now - timezero` until its first use (a game access, a register or halt
+/// change, or the next frame) freezes it. So a state and the lock it was saved
+/// with load in either order, and a pending clock saves the base it loaded.
 ///
 /// Register writes and halt follow Pan Docs, not PyBoy 2.7.0. See `set`.
 #[derive(Debug, Clone)]
@@ -134,21 +120,19 @@ pub struct Rtc {
     pub lock: Option<ClockLock>,
     pub day_carry: u8,
     pub halt: u8,
-    /// Elapsed seconds the clock reads while halted and settled. Zero while
-    /// running or pending.
+    /// Elapsed seconds while halted and settled. Zero while running or pending.
     pub frozen: f64,
     /// Halted, loaded from a base and not yet frozen (see the type docs).
     pub pending: bool,
-    /// Set by loading a save state, which does not hold the latch. The latch
-    /// is rebuilt from the clock at the first use, like `pending`.
+    /// Set by loading a save state, which does not hold the latch. The first
+    /// use rebuilds it from the clock.
     pub stale_latch: bool,
     pub latch_enabled: bool,
     pub latch: [u8; 5],
 }
 
-/// Clock components of an elapsed time: whole seconds 0..60, minutes 0..60,
-/// hours 0..24, the full day count (which may exceed 511 or be negative
-/// before the overflow is folded into the carry) and the sub-second fraction.
+/// Clock components of an elapsed time. `days` is the full count, which may be
+/// negative or exceed 511 before the overflow is folded into the carry.
 struct Parts {
     seconds: f64,
     minutes: f64,
@@ -178,16 +162,10 @@ impl Parts {
     }
 }
 
-/// Mask a written counter value to its hardware register width, then wrap an
-/// out-of-range value into range without carrying into the next unit.
-///
-/// The hardware registers keep 6 bits for seconds and minutes and 5 bits for
-/// hours. Emulator research reports that a value such as 61 seconds reads
-/// back as 61 and counts 62, 63, 0 without incrementing the minutes. This clock is a single timestamp and cannot hold
-/// 60 to 63, so it stores the value the hardware counter would wrap to at the
-/// same remainder: 60 to 63 become 0 to 3 (hours 24 to 31 become 0 to 7).
-/// The next carry into minutes (or days) then comes 4 seconds (or 8 hours)
-/// earlier than on hardware. Games never write these values.
+/// Mask a written counter to its register width, then wrap 60..=63 to 0..=3
+/// (hours 24..=31 to 0..=7) without a carry. Hardware is reported to hold 61
+/// and count 62, 63, 0 with no carry, which a single timestamp cannot, so the
+/// next carry comes 4 units (8 hours) early. Games never write these values.
 fn wrap_counter(value: u8, mask: u8, range: u8) -> f64 {
     let value = value & mask;
     f64::from(if value >= range { value - range } else { value })
@@ -228,8 +206,8 @@ impl Rtc {
         self.pending || self.stale_latch
     }
 
-    /// Finish a load at clock reading `now`: freeze a pending halted clock at
-    /// its reading and rebuild a stale latch. Does nothing otherwise.
+    /// Finish a load at clock reading `now`: freeze a pending clock and rebuild
+    /// a stale latch.
     pub fn settle(&mut self, now: f64) {
         if self.pending {
             self.frozen = now - self.timezero;
@@ -241,7 +219,7 @@ impl Rtc {
         }
     }
 
-    /// Make the clock read `t` at `now`, running or halted as it is.
+    /// Make the clock read `t` at `now`, running or halted.
     fn set_elapsed(&mut self, t: f64, now: f64) {
         self.settle(now);
         if self.halted() {
@@ -251,8 +229,7 @@ impl Rtc {
         }
     }
 
-    /// Stop or restart the clock at `now`. Halting freezes the current
-    /// reading. Resuming continues from the frozen reading.
+    /// Freeze the clock at `now`, or resume it from the frozen reading.
     pub fn set_halt(&mut self, halt: bool, now: f64) {
         self.settle(now);
         if halt && !self.halted() {
@@ -265,9 +242,8 @@ impl Rtc {
         }
     }
 
-    /// The base timestamp a serialized form holds at `now`: the stored base
-    /// while running, and the base that reads the frozen value at `now`
-    /// while halted.
+    /// The base timestamp to serialize at `now`. For a halted clock it is the
+    /// base that reads the frozen value at `now`.
     pub fn base(&self, now: f64) -> f64 {
         if self.halted() && !self.pending {
             now - self.frozen
@@ -276,8 +252,7 @@ impl Rtc {
         }
     }
 
-    /// Replace the clock with a serialized base, halt flag and carry flag.
-    /// A halted clock is left pending (see the type documentation).
+    /// Replace the clock with serialized fields. A halted clock is left pending.
     pub fn restore(&mut self, timezero: f64, halt: bool, day_carry: bool) {
         self.timezero = timezero;
         self.halt = u8::from(halt);
@@ -286,15 +261,15 @@ impl Rtc {
         self.day_carry = u8::from(day_carry);
     }
 
-    /// Set the base timestamp at `now`, keeping the halt and carry flags. A
-    /// halted clock freezes at the reading this base gives at `now`.
+    /// Set the base timestamp, keeping the halt and carry flags. A halted clock
+    /// freezes at the reading this base gives at `now`.
     pub fn set_base(&mut self, timezero: f64, now: f64) {
         self.restore(timezero, self.halted(), self.day_carry != 0);
         self.settle(now);
     }
 
-    /// The latch contents a fresh latch at `now` would hold, without the
-    /// side effects of `latch_rtc` (the carry and the 512-day shift).
+    /// What a latch at `now` would hold, without the side effects of
+    /// `latch_rtc` (the carry and the 512-day shift).
     pub fn latch_values(&self, now: f64) -> [u8; 5] {
         let registers = self.registers(now);
         [
@@ -309,11 +284,17 @@ impl Rtc {
     pub fn latch_rtc(&mut self, now: f64) {
         self.settle(now);
         let t = self.elapsed(now);
-        let days = (t / DAY).floor() as i64;
+        let Parts {
+            seconds,
+            minutes,
+            hours,
+            days,
+            ..
+        } = Parts::of(t);
         self.latch = [
-            t.rem_euclid(60.0) as u8,
-            (t / 60.0).floor().rem_euclid(60.0) as u8,
-            (t / 3600.0).floor().rem_euclid(24.0) as u8,
+            seconds as u8,
+            minutes as u8,
+            hours as u8,
             days as u8,
             (days >> 8) as u8,
         ];
@@ -328,14 +309,13 @@ impl Rtc {
         }
     }
 
-    /// Clock reading used for a cartridge access: the locked clock when one is
-    /// set, otherwise the caller's host time.
+    /// The locked clock's reading when a lock is set, otherwise `wall`.
     pub fn clock(&self, wall: f64) -> f64 {
         self.lock.as_ref().map_or(wall, ClockLock::now)
     }
 
-    /// Registers as the cartridge holds them at `now`, without latching. A
-    /// day count past 511 that no latch has folded yet reports the carry.
+    /// Registers at `now`, without latching. A day count past 511 that no latch
+    /// has folded yet reports the carry.
     pub fn registers(&self, now: f64) -> RtcRegisters {
         let parts = Parts::of(self.elapsed(now));
         RtcRegisters {
@@ -348,8 +328,8 @@ impl Rtc {
         }
     }
 
-    /// Make the registers read `registers` at `now`, whole seconds exactly.
-    /// The latched copy is untouched, as on hardware until the next latch.
+    /// Make the clock read `registers` at `now`, on a whole second. Fails when a
+    /// value is out of range. The latched copy is kept, unless it is stale.
     pub fn set_registers(&mut self, registers: RtcRegisters, now: f64) -> Result<(), &'static str> {
         if registers.seconds > 59
             || registers.minutes > 59
@@ -367,9 +347,8 @@ impl Rtc {
         Ok(())
     }
 
-    /// Serialize as a PyBoy 2.7.0 `.rtc` file at clock reading `now`. A
-    /// running clock does not depend on `now`. A halted one stores the base
-    /// that reads the frozen value at `now` (see the type documentation).
+    /// Serialize as a PyBoy 2.7.0 `.rtc` file at clock reading `now`, which
+    /// only a halted clock depends on (see `base`).
     pub fn to_file(&self, now: f64) -> [u8; RTC_FILE_LEN] {
         let mut out = [0; RTC_FILE_LEN];
         out[..8].copy_from_slice(&self.base(now).to_le_bytes());
@@ -378,11 +357,9 @@ impl Rtc {
         out
     }
 
-    /// The `.rtc` file a host-clock emulator would hold at `wall`: while a
-    /// lock is set the base timestamp is relative to the fake locked time, so
-    /// it is shifted by the same amount `unlock_clock` would shift it. The
-    /// registers then read the frozen value now and follow the host from here.
-    /// Without a lock this equals `to_file(wall)`. Fails if the shift is not finite.
+    /// The `.rtc` file `unlock_clock(wall)` would leave, with the lock kept, so
+    /// a host-clock emulator reads the same registers at `wall`. Fails if the
+    /// shifted base is not finite.
     pub fn to_file_following_host(&self, wall: f64) -> Result<[u8; RTC_FILE_LEN], &'static str> {
         let mut host = self.clone();
         host.unlock_clock(wall);
@@ -392,12 +369,9 @@ impl Rtc {
         Ok(host.to_file(wall))
     }
 
-    /// Load a PyBoy 2.7.0 `.rtc` file at clock reading `now`. Like PyBoy, the
-    /// first ten bytes are used and trailing bytes are ignored, and latched
-    /// registers are not part of the file. Unlike PyBoy, a non-finite
-    /// timestamp or a flag other than 0 or 1 is rejected, and the machine is
-    /// left unchanged. A halted clock is left pending, so it freezes at its
-    /// first use (see the type documentation).
+    /// Load a PyBoy 2.7.0 `.rtc` file, ignoring trailing bytes as PyBoy does. A
+    /// halted clock is left pending. Unlike PyBoy, fails without changes on a
+    /// non-finite timestamp or a flag other than 0 or 1.
     pub fn load_file(&mut self, bytes: &[u8]) -> Result<(), &'static str> {
         if bytes.len() < RTC_FILE_LEN {
             return Err("RTC file is shorter than 10 bytes");
@@ -415,17 +389,14 @@ impl Rtc {
         Ok(())
     }
 
-    /// Freeze the clock. `at` is the instant to freeze at; callers pass the
-    /// current reading when the caller has no preference.
+    /// Lock the clock at `at` seconds. Fails when `at` is out of range.
     pub fn lock_clock(&mut self, at: f64, follow_frames: bool) -> Result<(), &'static str> {
         self.lock = Some(ClockLock::new(at, 0.0, 0, follow_frames)?);
         Ok(())
     }
 
-    /// Release a locked clock so the host clock resumes. The base timestamp
-    /// is shifted so the registers continue from the frozen reading instead of
-    /// jumping to host time. A halted clock keeps its frozen value. A pending
-    /// one keeps its reading, as a running clock does.
+    /// Return to the host clock. The base is shifted so the registers continue
+    /// from the locked reading instead of jumping to host time.
     pub fn unlock_clock(&mut self, wall: f64) {
         if let Some(lock) = self.lock.take() {
             if !self.halted() || self.pending {
@@ -453,27 +424,16 @@ impl Rtc {
         }
     }
 
-    /// Write clock register `register` at `now`, as Pan Docs describes and
-    /// unlike PyBoy 2.7.0 (which shifts the base by the old component plus
-    /// the value in mixed units). The write sets exactly that counter and
-    /// leaves the others unchanged:
+    /// Write clock register 0x08 to 0x0C at `now`. As in Pan Docs and unlike
+    /// PyBoy 2.7.0, it sets only that counter. The latched copy is kept.
     ///
-    /// - 0x08 seconds (6 bits), 0x09 minutes (6 bits), 0x0A hours (5 bits).
-    ///   Out-of-range values wrap as `wrap_counter` describes.
+    /// - 0x08 seconds, 0x09 minutes, 0x0A hours, wrapped by `wrap_counter`.
     /// - 0x0B the low 8 bits of the 9-bit day counter.
-    /// - 0x0C bit 0 day counter bit 8, bit 6 halt, bit 7 day carry. Other
-    ///   bits are ignored.
+    /// - 0x0C bit 0 day counter bit 8, bit 6 halt, bit 7 day carry.
     ///
-    /// A seconds write also restarts the current second (the sub-second
-    /// fraction becomes zero). This is a choice of this port: a clock set by
-    /// the game then ticks on whole seconds after the write, whatever the
-    /// sub-second phase was before it. Other writes keep the fraction.
-    ///
-    /// A day count past 511 that no latch has folded yet is folded first: the
-    /// carry is set and the count wraps, as the hardware counter would have
-    /// done when it overflowed. Halting freezes the clock after the day bit
-    /// is applied. Resuming restarts it from the frozen value. The latched
-    /// copy is untouched until the next latch.
+    /// A seconds write also clears the sub-second fraction, a choice of this
+    /// port. A day count past 511 that no latch has folded sets the carry and
+    /// wraps first, as the hardware counter does when it overflows.
     pub fn set(&mut self, register: u8, value: u8, now: f64) {
         if !(8..=12).contains(&register) {
             return;
@@ -501,17 +461,12 @@ impl Rtc {
     }
 }
 
-/// Source of ROM generations. Each new ROM and each mutable borrow of one
-/// takes the next value, so two ROMs share a generation only when one is an
-/// unchanged clone of the other.
+/// Source of ROM generations. Two ROMs share one only when they are unchanged
+/// clones of the same ROM.
 static GENERATIONS: AtomicU64 = AtomicU64::new(1);
 
-/// Cartridge ROM bytes, read as a slice.
-///
-/// Every mutable borrow counts as a write and gives the ROM a new
-/// generation, so the motherboard's decoded instructions start over after
-/// the ROM is patched. A ROM bank switch is not a write: it changes which
-/// bytes are mapped, not the bytes.
+/// Cartridge ROM bytes, read as a slice. Every mutable borrow takes a new
+/// generation, which makes the motherboard's decoded instructions start over.
 #[derive(Debug, Clone)]
 pub struct Rom {
     bytes: Vec<u8>,
@@ -570,15 +525,19 @@ pub struct Cartridge {
     pub rtc: Option<Rtc>,
 }
 
+/// The header checksum a ROM must hold at 0x014d.
+pub fn header_checksum(rom: &[u8]) -> u8 {
+    rom[0x134..0x14d]
+        .iter()
+        .fold(0, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1))
+}
+
 impl Cartridge {
     pub fn new(rom: Vec<u8>, now: f64) -> Result<Self, &'static str> {
         if rom.is_empty() || rom.len() % 16384 != 0 {
             return Err("ROM length must be a positive multiple of 16384");
         }
-        let checksum = rom[0x134..0x14d]
-            .iter()
-            .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
-        if checksum != rom[0x14d] {
+        if header_checksum(&rom) != rom[0x14d] {
             return Err("Cartridge header checksum mismatch");
         }
         let carttype = rom[0x147];
@@ -627,19 +586,24 @@ impl Cartridge {
         self.rom.len() / 16384
     }
 
-    /// Types 0x08 and 0x09, ROM and RAM with no MBC, connect up to 8 KiB of
-    /// RAM through a decoder (Pan Docs, "No MBC"), so it always answers and
-    /// no write enables it. Without an MBC the two ROM banks stay fixed.
+    /// Types 0x08 and 0x09 connect up to 8 KiB of RAM without an MBC, so it
+    /// always answers (Pan Docs, "No MBC").
     fn ram_always_on(carttype: u8) -> bool {
         matches!(carttype, 8 | 9)
     }
 
-    /// The MBC3 RAM bank a select of `value` maps. 8 to 12 select a clock
-    /// register on a cartridge with a clock. Any other value picks a RAM
-    /// bank by its low bits, so reads and writes use the same bank. Pan
-    /// Docs leave a select of 8 to 12 without a clock open, and SameBoy and
-    /// Gambatte both mask it to the RAM there. MBC30, with 64 KiB of RAM,
-    /// has 8 RAM banks.
+    /// The ROM bank MBC1 maps at 0x0000.
+    pub(crate) fn mbc1_low_bank(&self) -> usize {
+        if self.memorymodel == 1 {
+            (usize::from(self.bank_select_register2) << 5) % self.rom_count()
+        } else {
+            0
+        }
+    }
+
+    /// The MBC3 RAM bank a select of `value` maps, or clock register 8 to 12.
+    /// Pan Docs leave 8 to 12 without a clock open. SameBoy and Gambatte both
+    /// mask it to the RAM. MBC30, with 64 KiB of RAM, has 8 RAM banks.
     fn mbc3_bank(&self, value: usize) -> usize {
         if self.rtc.is_some() && (8..=12).contains(&value) {
             value
@@ -648,11 +612,9 @@ impl Cartridge {
         }
     }
 
-    /// Registers a state from PyBoy or pyboy-rs 0.2.0 and older can hold
-    /// that this build's writes never set: on a cartridge without an MBC,
-    /// any bank but 1 or RAM that does not answer, and on MBC3 without a
-    /// clock, a RAM select of 8 to 12. Each becomes what the cartridge
-    /// holds now.
+    /// Replace banks that `write` never sets but a state from PyBoy or pyboy-rs
+    /// 0.2.0 and older can hold: without an MBC, any ROM bank but 1 or RAM that
+    /// does not answer, and on MBC3 without a clock, a RAM select of 8 to 12.
     pub fn fix_loaded_banks(&mut self) {
         match self.controller {
             Controller::RomOnly => {
@@ -713,8 +675,8 @@ impl Cartridge {
         self.write_at(address, value, || now);
     }
 
-    /// `write` with the host clock read through `wall`, only for a write to
-    /// the clock. Reading the host time costs more than most writes.
+    /// `write` that calls `wall` only for a write to the clock, as reading the
+    /// host time costs more than most writes.
     pub fn write_at(&mut self, address: u16, value: u8, wall: impl FnOnce() -> f64) {
         let count = self.rom_count();
         match self.controller {
@@ -740,11 +702,7 @@ impl Cartridge {
                     }
                     _ => {}
                 }
-                self.rombank_selected_low = if self.memorymodel == 1 {
-                    (usize::from(self.bank_select_register2) << 5) % count
-                } else {
-                    0
-                };
+                self.rombank_selected_low = self.mbc1_low_bank();
                 self.rombank_selected = ((usize::from(self.bank_select_register2) << 5)
                     | usize::from(self.bank_select_register1))
                     % count;
@@ -806,20 +764,25 @@ impl Cartridge {
         }
     }
 
-    /// Write one ROM byte. The motherboard's decoded instructions start over
-    /// after it, so `Motherboard::override_rom`, which drops only the ones
-    /// that read the byte, is the cheaper write on a running machine.
+    /// Write one ROM byte. Fails when out of bounds. All decoded instructions
+    /// start over, so `Motherboard::override_rom` is cheaper on a running machine.
     pub fn override_rom(
         &mut self,
         bank: usize,
         address: u16,
         value: u8,
     ) -> Result<(), &'static str> {
+        let offset = self.override_offset(bank, address)?;
+        self.rom[offset] = value;
+        Ok(())
+    }
+
+    /// The ROM offset of bank-relative `address`. Fails out of bounds.
+    pub(crate) fn override_offset(&self, bank: usize, address: u16) -> Result<usize, &'static str> {
         if bank >= self.rom_count() || address >= 0x4000 {
             return Err("ROM bank or bank-relative address out of bounds");
         }
-        self.rom[bank * 16384 + usize::from(address)] = value;
-        Ok(())
+        Ok(bank * 16384 + usize::from(address))
     }
 
     pub fn ram_bytes(&self) -> &[u8] {
@@ -842,9 +805,7 @@ mod tests {
         let mut rom = vec![0; 32 * 16384];
         rom[0x147] = 0x10;
         rom[0x149] = 3;
-        rom[0x14d] = rom[0x134..0x14d]
-            .iter()
-            .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
+        rom[0x14d] = header_checksum(&rom);
         rom
     }
 
@@ -876,7 +837,6 @@ mod tests {
         assert_eq!(other.base(now), 1_700_000_000.25);
         other.settle(now);
         assert_eq!((other.halt, other.day_carry, other.frozen), (1, 1, 99.75));
-        // Trailing bytes are ignored as PyBoy ignores them.
         let mut padded = bytes.to_vec();
         padded.extend([9, 9, 9]);
         other.load_file(&padded).unwrap();
@@ -913,7 +873,6 @@ mod tests {
         };
         rtc.set_registers(registers, 1_000_000.0).unwrap();
         assert_eq!(rtc.registers(1_000_000.0), registers);
-        // One minute later, with carry from seconds into minutes.
         let later = rtc.registers(1_000_060.0);
         assert_eq!((later.seconds, later.minutes), (59, 2));
         let mut bad = registers;
@@ -933,7 +892,6 @@ mod tests {
             .unwrap()
             .lock_clock(1_000.0, false)
             .unwrap();
-        // The host clock races ahead, but the cartridge sees none of it.
         latch(&mut cart, 9_999_999.0);
         assert_eq!(read_register(&mut cart, 8, 9_999_999.0), 0);
         cart.rtc.as_mut().unwrap().lock.as_mut().unwrap().offset += 3725.0;
@@ -967,13 +925,11 @@ mod tests {
         let frozen = rtc.registers(rtc.clock(7e9));
         let wall = 1_800_000_000.0;
         let exported = rtc.to_file_following_host(wall).unwrap();
-        // The lock itself is untouched, and the stored base is still the locked one.
         assert!(rtc.lock.is_some());
         assert_eq!(rtc.to_file(rtc.clock(wall))[..8], 1_000.0f64.to_le_bytes());
         let mut other = Rtc::new(0.0);
         other.load_file(&exported).unwrap();
         assert_eq!(other.registers(wall), frozen);
-        // Without a lock both exports agree.
         rtc.lock = None;
         assert_eq!(rtc.to_file_following_host(wall).unwrap(), rtc.to_file(wall));
         // A shift that overflows is refused rather than written.
@@ -1015,8 +971,7 @@ mod tests {
             .unwrap()
             .lock_clock(2_000.0, false)
             .unwrap();
-        // The locked clock (not the 123.0 host time) decides the elapsed
-        // time, 2000 s or 33 min 20 s. Writing day 3 keeps the rest.
+        // 2000 s is 33 min 20 s. Writing day 3 keeps the rest.
         cart.write(0x4000, 0x0b, 123.0);
         cart.write(0xa000, 3, 123.0);
         let rtc = cart.rtc.as_ref().unwrap();
@@ -1113,7 +1068,6 @@ mod tests {
             // The latch keeps the old values until the next latch.
             assert_eq!(read_register(&mut cart, 8, 0.0), 5);
             assert_eq!(game_reads(&mut cart), expected, "register {register:#x}");
-            // The clock keeps running from the written value.
             advance(&mut cart, 61.0);
             let later = cart.rtc.as_ref().unwrap().registers(at + 61.0);
             let written = cart.rtc.as_ref().unwrap().registers(at);
@@ -1133,7 +1087,7 @@ mod tests {
         assert_eq!(game_reads(&mut cart), [7, 8, 9, 0x34, 1]);
         let registers = cart.rtc.as_ref().unwrap().registers(2_000_000_000.0);
         assert_eq!(registers.days, 0x134);
-        // The seconds write restarted the second: exactly 1 s later it ticks.
+        // The seconds write restarted the second.
         advance(&mut cart, 0.999);
         assert_eq!(game_reads(&mut cart)[0], 7);
         advance(&mut cart, 0.001);
@@ -1193,7 +1147,6 @@ mod tests {
         write_register(&mut cart, 9, 30);
         advance(&mut cart, 100.0);
         assert_eq!(game_reads(&mut cart), [5, 30, 3, 2, 0x40]);
-        // Clearing halt resumes from the frozen value, not from host time.
         write_register(&mut cart, 12, 0x00);
         assert_eq!(game_reads(&mut cart), [5, 30, 3, 2, 0]);
         advance(&mut cart, 65.0);
@@ -1237,7 +1190,6 @@ mod tests {
         other.lock_clock(wall, false).unwrap();
         other.latch_rtc(other.clock(0.0));
         assert_eq!(other.frozen, 5_000.0);
-        // Unlocking keeps a halted clock frozen.
         rtc.unlock_clock(wall);
         assert_eq!(rtc.registers(wall + 1e6).seconds, 20);
         rtc.set_halt(false, wall);
@@ -1274,7 +1226,6 @@ mod tests {
         )
         .unwrap();
         assert_eq!(rtc.registers(1_001.0).seconds, 2);
-        // Setting the base of a halted clock freezes it at that base's reading.
         rtc.set_halt(true, 1_001.0);
         rtc.set_base(900.0, 1_000.0);
         assert!(rtc.halted() && rtc.frozen == 100.0);
@@ -1291,8 +1242,7 @@ mod tests {
         write_register(&mut cart, 12, 0x00);
         assert_eq!(game_reads(&mut cart)[4], 0x00);
 
-        // Day 511 halted at 23:59:59 stays there. Resume and one second later
-        // the counter wraps to 0 and the carry is set.
+        // One second before the day counter overflows.
         let mut cart = locked_cart(511.0 * DAY + 86_399.0, at);
         write_register(&mut cart, 12, 0x41);
         advance(&mut cart, 10.0);
@@ -1301,8 +1251,8 @@ mod tests {
         advance(&mut cart, 1.0);
         assert_eq!(game_reads(&mut cart), [0, 0, 0, 0, 0x80]);
 
-        // An overflow the game has not latched yet is folded into the carry
-        // by a write, and the halted latch path folds it too.
+        // A write folds an unlatched overflow into the carry, and so does a
+        // latch while halted.
         let mut cart = locked_cart(600.0 * DAY, at);
         let rtc = cart.rtc.as_ref().unwrap();
         assert!(rtc.registers(at).day_carry && rtc.day_carry == 0);

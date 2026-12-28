@@ -86,24 +86,38 @@ def worker(args):
         start = time.perf_counter()
         advance(machine, args.frames, args.mode)
         seconds = time.perf_counter() - start
-        # The format 15 body, which PyBoy saves too, so the outputs compare.
-        stream = io.BytesIO()
-        machine.save_state(stream)
-        state = stream.getvalue()
-        if hasattr(machine, "state_body"):
-            state = machine.state_body(state)
-        Path(str(args.prefix) + ".state").write_bytes(state)
-        Path(str(args.prefix) + ".rgba").write_bytes(bytes(machine.screen.raw_buffer))
-        Path(str(args.prefix) + ".audio").write_bytes(
-            bytes(machine.sound.raw_buffer[:machine.sound.raw_buffer_head]))
+        save_outputs(machine, args.prefix)
         result = {"seconds": seconds}
     for machine in machines:
         machine.stop(save=False)
     print(json.dumps(result))
 
 
+def save_outputs(machine, prefix):
+    # The format 15 body, which PyBoy saves too, so the outputs compare.
+    stream = io.BytesIO()
+    machine.save_state(stream)
+    state = stream.getvalue()
+    if hasattr(machine, "state_body"):
+        state = machine.state_body(state)
+    Path(f"{prefix}.state").write_bytes(state)
+    Path(f"{prefix}.rgba").write_bytes(bytes(machine.screen.raw_buffer))
+    Path(f"{prefix}.audio").write_bytes(bytes(machine.sound.raw_buffer[:machine.sound.raw_buffer_head]))
+
+
 def digest(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
+
+
+def cpu_model():
+    return next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
+                if line.startswith("model name"))
+
+
+def timing(seconds, frames):
+    median = statistics.median(seconds)
+    return {"median_seconds": median, "min_seconds": min(seconds),
+            "max_seconds": max(seconds), "fps": frames / median}
 
 
 def run(args):
@@ -127,8 +141,7 @@ def run(args):
         "metadata": {
             "date_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "platform": platform.platform(), "python": sys.version,
-            "cpu_model": next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
-                              if line.startswith("model name")),
+            "cpu_model": cpu_model(),
             "cpu_affinity": args.cpu, "load_average_start": os.getloadavg(),
             "pyboy_version": importlib.metadata.version("pyboy"),
             "rust_python_version": importlib.metadata.version("pyboy-rs"),
@@ -209,11 +222,8 @@ def run(args):
             for backend in BACKENDS:
                 rows = [row for row in output["speed"] if (row["rom"], row["mode"], row["backend"])
                         == (rom["label"], mode, backend)]
-                seconds = [row["seconds"] for row in rows]
-                median = statistics.median(seconds)
                 output["summary"].append({"rom": rom["label"], "mode": mode, "backend": backend,
-                                          "median_seconds": median, "min_seconds": min(seconds),
-                                          "max_seconds": max(seconds), "fps": rows[0]["frames"] / median})
+                                          **timing([row["seconds"] for row in rows], rows[0]["frames"])})
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(output, indent=2) + "\n")
     print(f"Results: {args.output}", flush=True)

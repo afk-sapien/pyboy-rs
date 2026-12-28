@@ -4,6 +4,7 @@ import types
 
 import pytest
 from pyboy_rs import Cartridge
+from conftest import fix_checksum
 
 
 def rom(carttype, banks=128):
@@ -11,15 +12,15 @@ def rom(carttype, banks=128):
     data[0x134:0x143] = bytes(15)
     data[0x147] = carttype
     data[0x149] = 3
-    data[0x14d] = (-sum(data[0x134:0x14d]) - 25) & 255
+    fix_checksum(data)
     return bytes(data)
 
 
 @pytest.mark.parametrize("carttype", [0, 8, 9])
 def test_cartridges_without_an_mbc_keep_fixed_rom_and_working_ram(carttype):
-    """Without an MBC the two ROM banks stay fixed. Types 0x08 and 0x09 wire
-    up to 8 KiB of RAM that always answers, and type 0x00 has none (Pan Docs,
-    "No MBC"). PyBoy 2.7.0 switches the upper bank and keeps the RAM off."""
+    """Types 0x08 and 0x09 have up to 8 KiB of RAM that always answers, type 0x00 has none (Pan Docs, "No MBC").
+
+    PyBoy 2.7.0 switches the upper bank and keeps the RAM off."""
     native = Cartridge(rom(carttype))
     rng = random.Random(carttype)
     ram = bytearray(8192)
@@ -89,11 +90,8 @@ def latched(native, clock):
     return values
 
 
-# Intentional divergence from PyBoy 2.7.0. PyBoy turns a game write into an
-# adjustment of its base timestamp with arithmetic that also moves the other
-# counters and ignores the halt bit, so a game that sets its clock reads back
-# something else. This port sets exactly the written counter, as Pan Docs
-# describes for the MBC3, and these checks no longer compare with PyBoy.
+# Intentional divergence: a write sets exactly that counter (Pan Docs, MBC3). PyBoy 2.7.0 also
+# moves the other counters and ignores the halt bit.
 def test_rtc_register_writes_set_exactly_that_counter(oracle, monkeypatch):
     clock = 1_000_000.0
     native = Cartridge(rom(0x10), clock=clock)
@@ -106,7 +104,6 @@ def test_rtc_register_writes_set_exactly_that_counter(oracle, monkeypatch):
         expected[register - 8] = value
         assert latched(native, clock) == expected
         start = expected
-    # PyBoy does not read the same values back, which is why this differs.
     monkeypatch.setattr(oracle.rtc, "time", types.SimpleNamespace(time=lambda: clock))
     reference = oracle.cartridge.load_cartridge(io.BytesIO(rom(0x10)), None, None)
     reference.setitem(0, 10)

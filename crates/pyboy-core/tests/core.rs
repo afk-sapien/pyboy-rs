@@ -1,4 +1,5 @@
 use pyboy_core::{
+    cartridge::header_checksum,
     cpu::{Cpu, FlatBus},
     interaction::{Button, Interaction},
     mb::Machine,
@@ -81,7 +82,7 @@ fn div_write_with_sound_off_keeps_a_large_clock_state_loadable() {
         machine.begin_frame(false, false);
         machine.run_frame().unwrap();
     }
-    // Move every absolute clock far past MAX_CYCLES, as in a long-running save made with sound on.
+    // Every absolute clock far past MAX_CYCLES, as in a long-running save made with sound on.
     let shift = 60_000_000_000_000 - machine.cpu.cycles;
     machine.cpu.cycles += shift;
     machine.mb.lcd.last_cycles += shift;
@@ -128,8 +129,7 @@ fn every_state_carries_the_section_and_a_state_without_it_loads() {
     assert_eq!(machine.state_body(&body).unwrap(), body);
     let section = &state[body.len()..];
     assert!(SECTION_SINCE.windows(2).all(|pair| pair[0] <= pair[1]));
-    // A state that needs no field newer than version 3 is saved as version
-    // 3, the bytes 0.2.0 saves.
+    // With no field newer than version 3 in use, it saves the bytes 0.2.0 saves.
     let mut header = b"PBRS".to_vec();
     header.extend(3u16.to_le_bytes());
     header.extend(SECTION_SINCE[2]);
@@ -143,8 +143,7 @@ fn every_state_carries_the_section_and_a_state_without_it_loads() {
     assert_eq!(section[23], 0);
     assert_eq!(section.len(), 24);
 
-    // A state without the section, as PyBoy and pyboy-rs 0.1.9 save it,
-    // loads with the section fields idle and saves the same body.
+    // PyBoy and pyboy-rs 0.1.9 save no section. The section fields load idle.
     let mut other = Machine::new(DEMO.to_vec(), None, None, false, 48000).unwrap();
     other.load_state(&body).unwrap();
     assert_eq!(other.save_state().unwrap(), state);
@@ -175,7 +174,6 @@ fn a_bad_or_newer_section_is_refused_without_mutation() {
         state
     };
 
-    // Foreign bytes after the body, and a section cut short or overlong.
     let mut foreign = before[..at].to_vec();
     foreign.extend(b"PBRZ\x01\x00\x00\x02\x00\x09\x00\x00\x00");
     refused(&mut machine, &foreign, "Trailing data");
@@ -191,9 +189,7 @@ fn a_bad_or_newer_section_is_refused_without_mutation() {
     refused(&mut machine, &edit(20, &[4]), "VRAM transfer");
     refused(&mut machine, &edit(22, &[8]), "timer state");
     refused(&mut machine, &edit(23, &[4]), "CPU state");
-    // Older sections are shorter: version 2 has no CPU byte, and version 1
-    // no timer byte either. With the newer bytes they are refused, and
-    // without them they load with those fields idle.
+    // Version 2 has no CPU byte and version 1 no timer byte either. Those fields load idle.
     for (version, length) in [(2u16, 10u32), (1, 9)] {
         let mut older = edit(4, &version.to_le_bytes());
         refused(&mut machine, &older, "section length");
@@ -203,7 +199,6 @@ fn a_bad_or_newer_section_is_refused_without_mutation() {
         assert_eq!(machine.save_state().unwrap(), before);
     }
 
-    // A newer version is refused with the release its header names.
     let mut newer = edit(4, &(SECTION_VERSION + 1).to_le_bytes());
     newer[at + 6..at + 9].copy_from_slice(&[0, 3, 1]);
     refused(&mut machine, &newer, "needs pyboy-rs 0.3.1 or newer");
@@ -254,9 +249,8 @@ fn only_lcd_positions_the_lcd_can_reach_load() {
     }
     let lcdc = machine.mb.lcd.lcdc;
     assert_ne!(lcdc & 128, 0);
-    // The positions pyboy-rs and PyBoy 2.7.0 write, as the LCD on or off, a
-    // restart pending, the STAT mode, the next mode and LY. With the LCD off
-    // or a restart pending, LY is 0 in mode 0, and PyBoy keeps any next mode.
+    // The positions pyboy-rs and PyBoy 2.7.0 write. With the LCD off or a
+    // restart pending, LY is 0 in mode 0, and PyBoy keeps any next mode.
     let reached = |on: bool, reset: bool, mode: u8, next: u8, ly: u8| {
         if !on || reset {
             return mode == 0 && ly == 0;
@@ -309,9 +303,8 @@ fn only_lcd_positions_the_lcd_can_reach_load() {
     }
 }
 
-/// A cartridge of `banks` ROM banks with the header's type and RAM size
-/// codes. Each bank starts with its number, low byte first, so banks 1 and
-/// 257 differ in their second byte.
+/// Each bank starts with its number, low byte first, so banks 1 and 257
+/// differ in their second byte.
 fn cart_rom(banks: usize, carttype: u8, ram_code: u8) -> Vec<u8> {
     let mut rom = vec![0; banks * 16384];
     for bank in 0..banks {
@@ -320,22 +313,18 @@ fn cart_rom(banks: usize, carttype: u8, ram_code: u8) -> Vec<u8> {
     rom[0x147] = carttype;
     rom[0x148] = banks.trailing_zeros() as u8 - 1;
     rom[0x149] = ram_code;
-    rom[0x14d] = rom[0x134..0x14d]
-        .iter()
-        .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
+    rom[0x14d] = header_checksum(&rom);
     rom
 }
 
-/// An MBC5 cartridge of 512 ROM banks, 8 MiB.
 fn mbc5_512_banks() -> Vec<u8> {
     cart_rom(512, 0x19, 0)
 }
 
 #[test]
 fn rom_and_ram_without_a_mapper_reads_its_ram_and_ignores_rom_writes() {
-    // Types 0x08 and 0x09 wire up to 8 KiB of RAM through a decoder, with
-    // no MBC: the RAM always answers, and ROM writes select nothing. Type
-    // 0x00 has no RAM.
+    // Types 0x08 and 0x09 wire up to 8 KiB of RAM through a decoder with no
+    // MBC, so the RAM always answers. Type 0x00 has no RAM.
     for (carttype, ram_code, ram) in [(0x08, 2, true), (0x09, 2, true), (0x00, 0, false)] {
         let rom = cart_rom(2, carttype, ram_code);
         let fresh = || Machine::new(rom.clone(), None, None, false, 48000).unwrap();
@@ -349,14 +338,13 @@ fn rom_and_ram_without_a_mapper_reads_its_ram_and_ignores_rom_writes() {
         let expected = if ram { [0x5a, 0xa5] } else { [0xff, 0xff] };
         assert_eq!([machine.read(0xa000), machine.read(0xbfff)], expected);
 
-        // A state keeps the RAM. A state with the RAM disabled or bank 0 in
-        // the upper window, as PyBoy and 0.2.0 save it, loads with the RAM
-        // answering and bank 1 there.
         let state = machine.save_state().unwrap();
         let mut loaded = fresh();
         loaded.load_state(&state).unwrap();
         assert_eq!([loaded.read(0xa000), loaded.read(0xbfff)], expected);
         assert_eq!(loaded.save_state().unwrap(), state);
+        // PyBoy and 0.2.0 save the RAM disabled or bank 0 in the upper window.
+        // That loads with the RAM answering and bank 1 there.
         machine.mb.cartridge.rambank_enabled = !ram;
         machine.mb.cartridge.rombank_selected = 0;
         let old = machine.save_state().unwrap();
@@ -369,8 +357,7 @@ fn rom_and_ram_without_a_mapper_reads_its_ram_and_ignores_rom_writes() {
 
 #[test]
 fn an_mbc5_ram_bank_past_the_cartridge_ram_is_refused() {
-    // MBC5 selects RAM bank value % banks, here 4, so no state holds a bank
-    // past the RAM a state keeps.
+    // MBC5 selects RAM bank value % banks, here 4, so no saved state holds bank 4.
     let rom = cart_rom(4, 0x1b, 3);
     let fresh = || Machine::new(rom.clone(), None, None, false, 48000).unwrap();
     let mut machine = fresh();
@@ -398,8 +385,8 @@ fn an_mbc5_rom_bank_above_255_survives_a_state() {
     assert_eq!(window(&mut loaded), [1, 1]);
     assert_eq!(loaded.save_state().unwrap(), state);
 
-    // Bank 1 saves what 0.2.0 saves for bank 257 too: the body with the low
-    // byte, as PyBoy saves it, and a version 3 section.
+    // 0.2.0 saves bank 257 as bank 1: the low byte in the body, as PyBoy
+    // does, and a version 3 section.
     let mut low = fresh();
     low.write(0x2000, 1);
     assert_eq!(window(&mut low), [1, 0]);
@@ -416,15 +403,14 @@ fn an_mbc5_rom_bank_above_255_survives_a_state() {
     section.push(1);
     assert_eq!(state[at..], section);
 
-    // A state without bit 8, from 0.2.0 or PyBoy, loads bank 1 as before.
+    // A state without bit 8, from 0.2.0 or PyBoy, loads bank 1.
     for old in [&low[..], &low[..at]] {
         let mut loaded = fresh();
         loaded.load_state(old).unwrap();
         assert_eq!(window(&mut loaded), [1, 0]);
     }
 
-    // High bits above bit 8, or bit 8 on a cartridge other than MBC5, are
-    // refused.
+    // Bits above bit 8, or bit 8 on a cartridge other than MBC5, are refused.
     let refused = |machine: &mut Machine, state: &[u8]| {
         let before = machine.save_state().unwrap();
         let error = machine.load_state(state).unwrap_err();
@@ -444,10 +430,9 @@ fn an_mbc5_rom_bank_above_255_survives_a_state() {
 
 #[test]
 fn mbc3_ram_banks_read_and_write_the_same_bytes() {
-    // (RAM size code, bank written, bank that shares its RAM). Without a
-    // clock, a select of 8 to 12 picks a RAM bank by its low bits, as in
-    // SameBoy and Gambatte. With 64 KiB of RAM (MBC30) banks 4 to 7 hold
-    // their own bytes.
+    // (RAM size code, bank written, bank that shares its RAM). Without a clock,
+    // 8 to 12 pick a RAM bank by their low bits, as in SameBoy and Gambatte.
+    // With 64 KiB of RAM (MBC30) banks 4 to 7 hold their own bytes.
     let ends = |machine: &mut Machine| [machine.read(0xa000), machine.read(0xbfff)];
     for (ram_code, bank, alias) in [(3, 9, 1), (3, 12, 0), (2, 10, 0), (5, 5, 5), (5, 12, 4)] {
         let rom = cart_rom(4, 0x13, ram_code);
@@ -462,8 +447,7 @@ fn mbc3_ram_banks_read_and_write_the_same_bytes() {
         assert_eq!(ends(&mut machine), [0x77, 0x88], "{bank}");
         machine.write(0x4000, bank);
 
-        // A state from 0.2.0 or PyBoy can hold the select of 8 to 12. It
-        // loads as the bank that select picks now.
+        // A state from 0.2.0 or PyBoy can hold the select of 8 to 12 itself.
         machine.mb.cartridge.rambank_selected = usize::from(bank);
         let state = machine.save_state().unwrap();
         let mut loaded = fresh();
@@ -486,9 +470,7 @@ fn a_value_too_wide_for_its_state_field_is_refused_at_save() {
 fn mbc3_rtc_demo() -> Vec<u8> {
     let mut rom = DEMO.to_vec();
     rom[0x147] = 0x10;
-    rom[0x14d] = rom[0x134..0x14d]
-        .iter()
-        .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
+    rom[0x14d] = header_checksum(&rom);
     rom
 }
 
@@ -517,8 +499,7 @@ fn machine_clock_lock_counts_completed_frames_only_when_following() {
     assert!(plain.rtc().is_err() && plain.clock_now().is_err() && plain.rtc_mut().is_err());
 }
 
-/// An MBC3 clock machine with RAM and clock access enabled and the clock
-/// locked at `at`, reading `elapsed` seconds.
+/// RAM and clock access is on, and the clock is locked at `at`, reading `elapsed` seconds.
 fn locked_rtc_machine(elapsed: f64, at: f64) -> Machine {
     let mut machine = Machine::new(mbc3_rtc_demo(), None, None, false, 48000).unwrap();
     machine.write(0x0000, 0x0a);
@@ -619,8 +600,7 @@ fn a_halted_clock_round_trips_through_a_state_at_the_same_reading() {
     assert_eq!(frozen_at_next_frame(&mut same), 12_345.0);
     source.begin_frame(false, false);
     assert_eq!(same.save_state().unwrap(), source.save_state().unwrap());
-    // Loading first and applying the saved lock afterwards gives the same
-    // frozen value and latch, whatever the host clock read at load.
+    // The host clock reading at load does not matter if the saved lock is applied after it.
     let mut host = Machine::new(mbc3_rtc_demo(), None, None, false, 48000).unwrap();
     host.load_state_at(&state, 2e9).unwrap();
     host.rtc_mut().unwrap().lock = lock.clone();
@@ -630,12 +610,11 @@ fn a_halted_clock_round_trips_through_a_state_at_the_same_reading() {
     let mut later = locked_rtc_machine(0.0, at + 510.0);
     later.load_state(&state).unwrap();
     assert_eq!(frozen_at_next_frame(&mut later), 12_355.0);
-    // An execution checkpoint restores the frozen value exactly anyway.
+    // An execution checkpoint restores the frozen value exactly.
     later.load_execution(&state, &runtime, 7).unwrap();
     assert_eq!(later.rtc().unwrap().frozen, 12_345.0);
     assert!(!later.rtc().unwrap().unsettled());
-    // On the host clock a settled halted clock ignores host time, and a
-    // state written at one instant is the same whenever it is written then.
+    // On the host clock a settled halted clock ignores host time.
     let mut host = Machine::new(mbc3_rtc_demo(), None, None, false, 48000).unwrap();
     host.load_state_at(&state, 2e9).unwrap();
     host.rtc_mut().unwrap().settle(2e9);
@@ -652,7 +631,7 @@ fn running_clock_states_keep_the_old_layout_and_bad_flags_are_rejected() {
     let at = 1_000_000.0;
     let mut machine = locked_rtc_machine(77.0, at);
     let state = machine.save_state().unwrap();
-    // The clock fields are the old ones: base, halt, carry, at the old offset.
+    // The clock fields: base, halt, carry.
     let base = (at - 77.0).to_le_bytes();
     let offset = state
         .windows(10)
@@ -666,8 +645,7 @@ fn running_clock_states_keep_the_old_layout_and_bad_flags_are_rejected() {
         bad[offset + index] = value;
         assert!(other.load_state(&bad).is_err());
     }
-    // A state written with halt set by an older build (where halt did not
-    // stop the clock) loads frozen at the loader's reading.
+    // Older builds save halt set on a running clock. It loads frozen at the loader's reading.
     let mut halted = state.clone();
     halted[offset + 8] = 1;
     machine.load_state(&halted).unwrap();
@@ -694,8 +672,8 @@ fn only_a_halted_clock_writes_runtime_version_two() {
     // Version 2 is version 1 followed by the frozen reading.
     assert_eq!(halted[1..halted.len() - 8], runtime[1..]);
     assert_eq!(halted[halted.len() - 8..], 10.0f64.to_le_bytes());
-    // A version 1 runtime of a halted clock (from 0.1.1) leaves it pending
-    // from the state's base, so it freezes at the reading the state gives.
+    // A version 1 runtime of a halted clock (from 0.1.1) has no frozen
+    // reading, so the clock freezes at the reading the state gives.
     let mut old = halted[..halted.len() - 8].to_vec();
     old[0] = 1;
     machine.rtc_mut().unwrap().frozen = 99.0;
@@ -727,9 +705,7 @@ fn new_machine(cgb: bool, sound: bool, rate: u32) -> Machine {
     let mut rom = DEMO.to_vec();
     if cgb {
         rom[0x143] = 0x80;
-        rom[0x14d] = rom[0x134..0x14d]
-            .iter()
-            .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
+        rom[0x14d] = header_checksum(&rom);
     }
     Machine::new(rom, None, None, sound, rate).unwrap()
 }
@@ -753,22 +729,25 @@ fn dmg_machine(sound: bool) -> Machine {
     machine
 }
 
-/// The CGB demo after its boot animation, switched to double speed the way
-/// a speed switch at a frame end leaves it.
+/// The CGB demo after its boot animation, as a speed switch at a frame end leaves it.
 fn double_speed_machine() -> Machine {
     let mut machine = new_machine(true, true, EXACT_RATE);
     run_frames(&mut machine, 200);
-    machine.mb.key1 = 0x80;
-    machine.mb.double_speed = true;
-    machine.mb.lcd.speed_shift = 1;
-    machine.mb.sound.speed_shift = 1;
+    set_double_speed(&mut machine);
     run_frames(&mut machine, 30);
     machine
 }
 
-/// Move every absolute clock forward as a run that much longer would have.
-/// This restates the clock list instead of calling the rebase. The APU
-/// divider grows by a multiple of 8, so its phase stays.
+/// The fields `switch_speed` leaves at a frame end.
+fn set_double_speed(machine: &mut Machine) {
+    machine.mb.key1 = 0x80;
+    machine.mb.double_speed = true;
+    machine.mb.lcd.speed_shift = 1;
+    machine.mb.sound.speed_shift = 1;
+}
+
+/// Restates the list of absolute clocks instead of calling the rebase it checks.
+/// The APU divider grows by a multiple of 8, so its phase stays.
 fn shift_clocks(machine: &mut Machine, cpu: i64, sound: i64) {
     machine.cpu.cycles += cpu;
     let mb = &mut machine.mb;
@@ -808,8 +787,8 @@ fn clock_offsets(machine: &Machine) -> Vec<f64> {
     ]
 }
 
-/// Start all four channels with length counters, envelopes and a sweep, so
-/// every step of the APU divider shows in the samples.
+/// All four channels with length counters, envelopes and a sweep, so every
+/// step of the APU divider shows in the samples.
 fn play_notes(machine: &mut Machine) {
     let registers = [
         (0xff26, 0x80),
@@ -848,9 +827,8 @@ fn play_notes(machine: &mut Machine) {
     }
 }
 
-/// Run two machines frame by frame with the same notes and require the same
-/// screen every frame. Audio and the sound clocks must match too when
-/// cycles per sample is whole.
+/// The screen must match every frame. Audio and the sound clocks must match
+/// too when cycles per sample is whole.
 fn assert_same_run(a: &mut Machine, b: &mut Machine, frames: usize) {
     let exact = a.mb.sound.cycles_per_sample.fract() == 0.0;
     let mut sounding = 0;
@@ -930,8 +908,7 @@ fn only_a_state_past_the_old_cap_is_rebased_on_load() {
     assert_eq!(load(CLOCK_CAP), Ok((CLOCK_CAP, true)));
     assert_eq!(load(CLOCK_CAP + 1), Ok(((1 << 40) + 1, false)));
 
-    // A state no rebase can bring under the cap is still refused and leaves
-    // the machine as it was.
+    // A state no rebase can bring under the cap is refused.
     let mut broken = short.clone();
     shift_clocks(&mut broken, CLOCK_CAP, CLOCK_CAP);
     broken.mb.timer.last_cycles = 0;
@@ -961,9 +938,8 @@ fn a_frame_ending_past_half_the_cap_rebases() {
 
 #[test]
 fn a_run_across_the_rebase_matches_the_same_run_at_small_clocks() {
-    // At 48 kHz the sample deadlines are fractions that round on a coarser
-    // float grid at large clocks, before any rebase, so only the screen,
-    // RAM and CPU clocks compare there.
+    // At 48 kHz the fractional sample deadlines round more coarsely at large
+    // clocks, so only the screen, RAM and CPU clocks compare there.
     let mut default_rate = new_machine(false, true, 48000);
     run_frames(&mut default_rate, 120);
     for (mut short, frames) in [
@@ -980,7 +956,6 @@ fn a_run_across_the_rebase_matches_the_same_run_at_small_clocks() {
         assert_same_run(&mut short, &mut long, frames);
         assert!(long.cpu.cycles < 1 << 41);
 
-        // Saving and loading the rebased run is exact.
         let state = long.save_state().unwrap();
         let mut loaded = fresh_like(&long);
         loaded.load_state(&state).unwrap();
@@ -989,13 +964,23 @@ fn a_run_across_the_rebase_matches_the_same_run_at_small_clocks() {
     }
 }
 
-/// The same machine with the instruction cache off, which fetches and
-/// decodes every instruction through the bus.
+/// With the instruction cache off, every instruction is fetched through the bus.
 #[cfg(feature = "instruction-cache-switch")]
 fn fetching_copy(machine: &Machine) -> Machine {
     let mut copy = machine.clone();
     copy.mb.instruction_cache = false;
     copy
+}
+
+#[cfg(feature = "instruction-cache-switch")]
+fn assert_same_frame(cached: &mut Machine, fetched: &mut Machine, at: &str) {
+    let state = cached.save_state().unwrap();
+    assert_eq!(state, fetched.save_state().unwrap(), "{at}");
+    assert_eq!(
+        cached.mb.sound.samples(),
+        fetched.mb.sound.samples(),
+        "{at}"
+    );
 }
 
 #[test]
@@ -1023,16 +1008,11 @@ fn the_instruction_cache_runs_the_same_frames_as_fetching() {
                     6 => machine.button(button, false),
                     _ => {}
                 }
-                // Rendered and unrendered frames, as an app runs them.
                 machine.begin_frame(frame % 4 == 0, true);
                 assert!(machine.run_frame().unwrap());
             }
-            assert_eq!(
-                cached.save_state().unwrap(),
-                fetched.save_state().unwrap(),
-                "cgb {cgb}, frame {frame}"
-            );
-            assert_eq!(cached.mb.sound.samples(), fetched.mb.sound.samples());
+            let at = format!("cgb {cgb}, frame {frame}");
+            assert_same_frame(&mut cached, &mut fetched, &at);
         }
         assert!(cached.mb.instruction_cache_bytes() > 0);
         assert_eq!(fetched.mb.instruction_cache_bytes(), 0);
@@ -1042,16 +1022,14 @@ fn the_instruction_cache_runs_the_same_frames_as_fetching() {
 #[test]
 #[cfg(feature = "instruction-cache-switch")]
 fn a_rom_patch_reaches_code_the_cache_already_decoded() {
-    // Each way to write ROM bytes: through the cartridge, through the ROM
-    // slice, and through the motherboard as the Python ROM writes do. Only
-    // the last keeps the decoded instructions that do not read the bytes.
+    // Through the cartridge, the ROM slice, and the motherboard as Python does.
+    // Only the last keeps the decoded instructions that do not read the bytes.
     for way in 0..3 {
         let mut cached = new_machine(false, false, 48000);
         run_frames(&mut cached, 120);
         let mut fetched = fetching_copy(&cached);
         let mut unpatched = cached.clone();
-        // The demo idles in a loop in ROM, so the frame ends inside code
-        // that ran, and was decoded, many times.
+        // The demo idles in a loop in ROM, so the frame ends inside decoded code.
         let pc = cached.cpu.pc as usize;
         assert!(pc < 0x8000, "the demo idles at {pc:#x}");
         let (bank, address) = if pc < 0x4000 {
@@ -1080,11 +1058,8 @@ fn a_rom_patch_reaches_code_the_cache_already_decoded() {
                 results.push(machine.run_frame());
             }
             assert_eq!(results[0], results[1], "way {way}, frame {frame}");
-            assert_eq!(
-                cached.save_state().unwrap(),
-                fetched.save_state().unwrap(),
-                "way {way}, frame {frame}"
-            );
+            let at = format!("way {way}, frame {frame}");
+            assert_same_frame(&mut cached, &mut fetched, &at);
             if results[0].is_err() {
                 break;
             }
@@ -1097,39 +1072,21 @@ fn a_rom_patch_reaches_code_the_cache_already_decoded() {
     }
 }
 
-/// Run the instruction under a breakpoint that stopped `machine`, as the
-/// Python hooks do. `set` puts the byte back when given true and the
-/// breakpoint when given false.
+/// Run the instruction under a breakpoint, as the Python hooks do. `set` puts
+/// the byte back when given true and the breakpoint when given false.
 #[cfg(feature = "instruction-cache-switch")]
 fn step_over(machine: &mut Machine, set: impl Fn(&mut Machine, bool)) {
     set(machine, true);
-    // As the Python step_instruction and clear_breakpoint do.
-    machine.mb.singlestep = false;
-    machine.cpu.bail = false;
-    machine.cpu.tick(&mut machine.mb, 4).unwrap();
-    let cycles = machine.cpu.cycles;
-    machine.mb.sound.tick(cycles);
-    if machine.mb.serial.tick(cycles) {
-        machine.cpu.set_interruptflag(8);
-    }
-    if machine.mb.timer.tick(cycles) {
-        machine.cpu.set_interruptflag(4);
-    }
-    let flags = machine.mb.lcd.tick(cycles);
-    machine.cpu.set_interruptflag(flags);
-    machine.mb.singlestep = false;
-    machine.mb.singlestep_latch = false;
-    machine.cpu.bail = false;
+    machine.step_instruction().unwrap();
+    machine.clear_breakpoint();
     set(machine, false);
 }
 
 #[test]
 #[cfg(feature = "instruction-cache-switch")]
 fn a_breakpoint_on_running_code_runs_as_fetching_does() {
-    // A breakpoint as the Python hooks set one, on a byte of code that runs
-    // every frame: write 0xdb, and on every stop put the byte back, run its
-    // instruction, and write 0xdb again. Every write goes through the
-    // motherboard, so only the decoded instructions that read it drop.
+    // As the Python hooks do, write 0xdb through the motherboard, so only the
+    // decoded instructions that read the byte drop.
     let mut cached = new_machine(false, false, 48000);
     run_frames(&mut cached, 120);
     let mut fetched = fetching_copy(&cached);
@@ -1137,8 +1094,7 @@ fn a_breakpoint_on_running_code_runs_as_fetching_does() {
     assert!(pc < 0x4000, "the demo idles at {pc:#x}");
     let address = u16::try_from(pc).unwrap();
     let original = cached.mb.cartridge.rom[pc];
-    // Stepping over the breakpoint runs the same instruction, so the states
-    // match even when a machine misses a stop. The stop counts tell.
+    // The states match even when a machine misses a stop, so count the stops.
     let mut stops = [0; 2];
     for machine in [&mut cached, &mut fetched] {
         machine.mb.override_rom(0, address, 0xdb).unwrap();
@@ -1156,11 +1112,7 @@ fn a_breakpoint_on_running_code_runs_as_fetching_does() {
             }
         }
         assert_eq!(stops[0], stops[1], "frame {frame}");
-        assert_eq!(
-            cached.save_state().unwrap(),
-            fetched.save_state().unwrap(),
-            "frame {frame}"
-        );
+        assert_same_frame(&mut cached, &mut fetched, &format!("frame {frame}"));
     }
     assert!(stops[0] >= 60, "the breakpoint stopped {} times", stops[0]);
 }
@@ -1169,8 +1121,8 @@ fn a_breakpoint_on_running_code_runs_as_fetching_does() {
 #[cfg(feature = "instruction-cache-switch")]
 const COUNTDOWN: [u8; 3] = [0x3d, 0x20, 0xfd];
 
-/// Every start value of A, with slices that end at every instruction near
-/// the start of the countdown and near its end, and in the middle of it.
+/// Every start value of A, with slices that end at every instruction near both
+/// ends of the countdown and once in its middle.
 #[test]
 #[cfg(feature = "instruction-cache-switch")]
 fn a_countdown_in_high_ram_runs_as_fetching_does() {
@@ -1248,8 +1200,7 @@ fn a_countdown_entered_with_bail_set_runs_one_instruction() {
     }
 }
 
-/// Another byte in the loop, as code written over it or a breakpoint puts
-/// there, and single steps leave every instruction to run on its own.
+/// Code written over the loop, a breakpoint in it and single steps all stop the skip.
 #[test]
 #[cfg(feature = "instruction-cache-switch")]
 fn only_an_unbroken_countdown_is_skipped() {
@@ -1287,26 +1238,32 @@ fn only_an_unbroken_countdown_is_skipped() {
     }
 }
 
-/// A 32 KiB cartridge that starts an OAM transfer from high RAM and waits
-/// for it with a countdown, over and over with another count each time, 0
-/// for 256 turns among them. VBlank, STAT at each HBlank and a timer that
-/// overflows every 208 cycles interrupt it. Every timer period is a multiple
-/// of the 16 cycles of a turn, so the timer alone would keep hitting the same
-/// part of a turn. The code around the countdown, the handlers and a line of
-/// 456 cycles are no multiples of 16, and they move the countdown against the
-/// interrupts, which so land all over it. Every handler counts in work RAM.
+/// A 32 KiB ROM-only cartridge that starts at 0x0150. Its VBlank, STAT and timer
+/// interrupts jump to 0x0200 plus each of `handlers`.
+#[cfg(feature = "instruction-cache-switch")]
+fn test_rom(cgb: bool, handlers: [u8; 3]) -> Vec<u8> {
+    let mut rom = vec![0u8; 0x8000];
+    // The logo and title of the demo, so any boot ROM accepts the header.
+    rom[0x100..0x150].copy_from_slice(&DEMO[0x100..0x150]);
+    rom[0x100..0x104].copy_from_slice(&[0x00, 0xc3, 0x50, 0x01]); // nop; jp 0x0150
+    rom[0x143] = if cgb { 0x80 } else { 0x00 };
+    rom[0x147..0x14a].fill(0);
+    for (at, handler) in [0x40, 0x48, 0x50].into_iter().zip(handlers) {
+        rom[at..at + 3].copy_from_slice(&[0xc3, handler, 0x02]);
+    }
+    rom[0x14d] = header_checksum(&rom);
+    rom
+}
+
+/// Waits for OAM transfers with a countdown in high RAM, with another count each
+/// time, 0 for 256 turns among them. The 208 cycle timer period is a multiple of
+/// the 16 cycle turn, so alone it would always hit the same part of a turn. The
+/// code around the countdown, the handlers and the 456 cycle line are not, which
+/// spreads the interrupts all over it. Every handler counts in work RAM.
 #[cfg(feature = "instruction-cache-switch")]
 fn oam_wait_rom(cgb: bool) -> Vec<u8> {
-    let mut rom = vec![0u8; 0x8000];
+    let mut rom = test_rom(cgb, [0x00, 0x10, 0x20]);
     let mut put = |at: usize, code: &[u8]| rom[at..at + code.len()].copy_from_slice(code);
-    // The logo and title of the demo, so any boot ROM accepts the header.
-    put(0x100, &DEMO[0x100..0x150]);
-    put(0x100, &[0x00, 0xc3, 0x50, 0x01]); // nop; jp 0x0150
-    put(0x143, &[if cgb { 0x80 } else { 0x00 }]);
-    put(0x147, &[0x00, 0x00, 0x00]); // ROM only, 32 KiB, no RAM
-    put(0x40, &[0xc3, 0x00, 0x02]); // VBlank: jp 0x0200
-    put(0x48, &[0xc3, 0x10, 0x02]); // STAT: jp 0x0210
-    put(0x50, &[0xc3, 0x20, 0x02]); // timer: jp 0x0220
     #[rustfmt::skip]
     put(0x150, &[
         0xf3,             // di
@@ -1353,28 +1310,18 @@ fn oam_wait_rom(cgb: bool) -> Vec<u8> {
             0xd9,                // reti
         ]);
     }
-    rom[0x14d] = rom[0x134..0x14d]
-        .iter()
-        .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
     rom
 }
 
-/// Run whole frames of `oam_wait_rom` on both machines and compare
-/// everything they give, then whether each interrupt came at the same cycle
-/// and the same instruction with the same A. Returns the program counter
-/// and A of each interrupt that came inside the countdown.
+/// Compare both machines after a frame of `oam_wait_rom`. Returns the program
+/// counter and A of each interrupt that came inside the countdown.
 #[cfg(feature = "instruction-cache-switch")]
 fn assert_same_waits(cached: &mut Machine, fetched: &mut Machine, frame: usize) -> Vec<(i64, i64)> {
     assert_eq!(
         cached.cpu.interrupt_log, fetched.cpu.interrupt_log,
         "frame {frame}"
     );
-    assert_eq!(
-        cached.save_state().unwrap(),
-        fetched.save_state().unwrap(),
-        "frame {frame}"
-    );
-    assert_eq!(cached.mb.sound.samples(), fetched.mb.sound.samples());
+    assert_same_frame(cached, fetched, &format!("frame {frame}"));
     assert!(cached.mb.lcd.framebuffer == fetched.mb.lcd.framebuffer);
     fetched.cpu.interrupt_log = Some(Vec::new());
     let log = cached.cpu.interrupt_log.replace(Vec::new()).unwrap();
@@ -1397,10 +1344,7 @@ fn interrupts_land_on_the_same_turn_of_a_countdown() {
                 if !cgb {
                     continue;
                 }
-                cached.mb.key1 = 0x80;
-                cached.mb.double_speed = true;
-                cached.mb.lcd.speed_shift = 1;
-                cached.mb.sound.speed_shift = 1;
+                set_double_speed(&mut cached);
             }
             cached.cpu.interrupt_log = Some(Vec::new());
             cached.mb.skipped_countdown_turns = 0;
@@ -1441,10 +1385,8 @@ fn interrupts_land_on_the_same_turn_of_a_countdown() {
     }
 }
 
-/// Breakpoints on the call of the wait and in the timer handler that
-/// interrupts it, and on both instructions of the countdown itself. Its
-/// third byte is an operand, which `only_an_unbroken_countdown_is_skipped`
-/// changes.
+/// On the call of the wait, in the timer handler and on both instructions of the
+/// countdown. `only_an_unbroken_countdown_is_skipped` covers its operand byte.
 #[test]
 #[cfg(feature = "instruction-cache-switch")]
 fn breakpoints_around_a_countdown_stop_as_fetching_does() {
@@ -1484,31 +1426,17 @@ fn breakpoints_around_a_countdown_stop_as_fetching_does() {
     }
 }
 
-/// A 32 KiB cartridge that keeps changing what the LCD interrupts on, with
-/// VBlank, STAT and timer interrupts on. Each pass of the main loop picks
-/// STAT sources from a table, none for long stretches, and sets LYC. Then
-/// it runs a delay loop of up to a frame that touches no register, reads
-/// LY and STAT, and on 1 pass in 4 polls LY for the next line. Every 8th
-/// pass it requests a STAT interrupt through IF under DI and enables
-/// interrupts with it pending, and every 16th it halts. Twice in 256
-/// passes it switches the LCD off, once for less than a frame and once for
-/// more. On CGB it also starts HBlank DMA and switches speed, staying in
-/// double speed for 16 passes in 256. The STAT handler moves LYC 7 lines
-/// on, and the timer handler reads STAT. Counters in work RAM show that
-/// the handlers ran and the LCD went off.
+/// Keeps changing what the LCD interrupts on. Each pass picks STAT sources from
+/// a table, sets LYC, delays up to a frame without touching a register, then
+/// reads LY and STAT. Some passes poll LY, enable interrupts with a STAT request
+/// pending, halt, or switch the LCD off for less or more than a frame. On CGB it
+/// also runs HBlank DMA and switches speed. Counters in work RAM show that the
+/// handlers ran and the LCD went off.
 #[cfg(feature = "instruction-cache-switch")]
 #[allow(clippy::too_many_lines)] // One program, listed instruction by instruction.
 fn lcd_source_rom(cgb: bool) -> Vec<u8> {
-    let mut rom = vec![0u8; 0x8000];
+    let mut rom = test_rom(cgb, [0x40, 0x60, 0x80]);
     let mut put = |at: usize, code: &[u8]| rom[at..at + code.len()].copy_from_slice(code);
-    // The logo and title of the demo, so any boot ROM accepts the header.
-    put(0x100, &DEMO[0x100..0x150]);
-    put(0x100, &[0x00, 0xc3, 0x50, 0x01]); // nop; jp 0x0150
-    put(0x143, &[if cgb { 0x80 } else { 0x00 }]);
-    put(0x147, &[0x00, 0x00, 0x00]); // ROM only, 32 KiB, no RAM
-    put(0x40, &[0xc3, 0x40, 0x02]); // VBlank: jp 0x0240
-    put(0x48, &[0xc3, 0x60, 0x02]); // STAT: jp 0x0260
-    put(0x50, &[0xc3, 0x80, 0x02]); // timer: jp 0x0280
     #[rustfmt::skip]
     put(0x150, &[
         0xf3,             // di
@@ -1677,9 +1605,6 @@ fn lcd_source_rom(cgb: bool) -> Vec<u8> {
     // STAT sources by pass: none, LYC, none, OAM, VBlank, HBlank, none, all
     // but HBlank.
     put(0x300, &[0x00, 0x40, 0x00, 0x20, 0x10, 0x08, 0x00, 0x70]);
-    rom[0x14d] = rom[0x134..0x14d]
-        .iter()
-        .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
     rom
 }
 
@@ -1706,19 +1631,14 @@ fn skipped_lcd_mode_changes_run_as_every_slice_end() {
                 machine.begin_frame(render, true);
                 assert!(machine.run_frame().unwrap());
             }
-            // A moved interrupt can leave no trace in the state once its
-            // return address on the stack is overwritten, so compare where
-            // each one was taken.
+            // A moved interrupt leaves no trace in the state once its return
+            // address is overwritten, so compare where each was taken.
             assert_eq!(
                 cached.cpu.interrupt_log, fetched.cpu.interrupt_log,
                 "cgb {cgb}, frame {frame}"
             );
-            assert_eq!(
-                cached.save_state().unwrap(),
-                fetched.save_state().unwrap(),
-                "cgb {cgb}, frame {frame}"
-            );
-            assert_eq!(cached.mb.sound.samples(), fetched.mb.sound.samples());
+            let at = format!("cgb {cgb}, frame {frame}");
+            assert_same_frame(&mut cached, &mut fetched, &at);
             if render {
                 assert!(cached.mb.lcd.framebuffer == fetched.mb.lcd.framebuffer);
             }
@@ -1729,7 +1649,7 @@ fn skipped_lcd_mode_changes_run_as_every_slice_end() {
             }
             double_speed_frames += usize::from(cached.mb.double_speed);
         }
-        // VBlank, STAT and timer interrupts all ran, and the LCD went off.
+        // VBlank, STAT and timer interrupts all ran. 0xc005 counts LCD offs.
         assert!(
             interrupts[..3].iter().all(|&count| count > 600),
             "cgb {cgb}, interrupts {interrupts:?}"

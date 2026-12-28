@@ -6,13 +6,9 @@ import time
 from pathlib import Path
 
 from ._native import Machine
-from .execution import Execution
+from .execution import BUTTONS, Execution
 
-BUTTONS = ("up", "down", "right", "left", "a", "b", "select", "start")
-# The longest run of frames one native call makes with the GIL released. Python
-# checks for signals such as Ctrl+C between calls, so a long tick stays
-# interruptible. 600 frames are ten emulated seconds, well under a second of
-# real time.
+# Most frames per native call. Python checks for signals such as Ctrl+C only between calls.
 NATIVE_RUN = 600
 
 
@@ -86,11 +82,9 @@ class Memory:
         return self._machine.read_bytes(start, stop)
 
     def read_bank_bytes(self, bank, start, stop):
-        """Read ``memory[bank, start:stop]`` as one detached byte block.
+        """Read ``memory[bank, start:stop]`` as one detached byte block, with the same bytes and errors.
 
-        The bytes and errors are exactly those of the per-address bank reads, so a whole
-        WRAM bank, cartridge RAM bank or VRAM bank costs a single call. An empty range is
-        allowed and returns ``b""``.
+        An empty range returns ``b""``.
         """
         bank, start, stop = operator.index(bank), operator.index(start), operator.index(stop)
         if not 0 <= start <= stop <= 65536:
@@ -119,6 +113,12 @@ class Memory:
                     if key not in self._rom_original:
                         self._rom_original[key] = self._machine.read_bank(*key)
                 self._machine.write_bank(bank, address, byte)
+
+    def _overlays(self):
+        """Every ROM byte that differs from the loaded ROM, as (bank, address, value)."""
+        return [(bank, address, self[bank, address])
+                for (bank, address), original in sorted(self._rom_original.items())
+                if self[bank, address] != original]
 
 
 class Registers:
@@ -187,10 +187,7 @@ class Sound:
 
 
 class PyBoy(Execution):
-    """Run DMG and CGB games in Rust through a headless PyBoy-compatible API.
-
-    Desktop plugins and game wrappers are outside this initial API surface.
-    """
+    """Headless PyBoy-compatible API for DMG and CGB games, without plugins or game wrappers."""
 
     def __init__(self, gamerom, *, window="null", bootrom=None, cgb=None,
                  sound_emulated=True, sound_sample_rate=48000, sound_volume=100,
@@ -249,8 +246,7 @@ class PyBoy(Execution):
         return self._machine.cgb
 
     def _refresh(self, force=True):
-        # A tick copies only a buffer the machine wrote since the last copy,
-        # so the screen and audio read the same after any tick.
+        # Without force, copies only a buffer the machine wrote since the last copy.
         self._machine.refresh(self.screen._pixels, self.sound._buffer, force)
 
     def set_emulation_speed(self, target_speed):
@@ -300,8 +296,7 @@ class PyBoy(Execution):
         collected = None
         try:
             index = 0
-            # A hook may stop the emulator. As in PyBoy 2.7.0, the frame it
-            # stopped in ends and no later frame runs.
+            # As in PyBoy 2.7.0, the frame a hook stops the emulator in ends and no later frame runs.
             while index < count and not self.stopped:
                 recorded_events = list(self._events) if self._recording is not None else None
                 for event in self._events:
@@ -315,9 +310,8 @@ class PyBoy(Execution):
                     last = index + frames == count
                     done = self._machine.run_frames(frames, bool(render and last), bool(sound and last))
                     if done < frames:
-                        # A hook stopped the run inside a frame. Finish that frame and
-                        # end the run there, since the hook may have sent input,
-                        # paused or loaded a state.
+                        # A hook hit inside a frame. End the run with that frame, since the
+                        # hook may have sent input, paused or loaded a state.
                         self._handle_hook()
                         while not self._machine.run_frame():
                             self._handle_hook()
@@ -358,16 +352,14 @@ class PyBoy(Execution):
         return index == count and not self._quitting
 
     def _native_run(self, remaining, read_range):
-        """How many of the next frames run in one native call, or 0 when the next
-        frame runs from Python. Frames in one call need no Python between them: a
-        recording records every frame, a read collects from its last frame, and
-        queued input is applied when its frame comes."""
+        """How many of the next frames need no Python between them, or 0 when the next one runs from Python.
+
+        A recording needs Python on every frame and a read on its last frame."""
         if self._recording is not None:
             return 0
         frames = min(remaining - (read_range is not None), NATIVE_RUN)
         if self._queued_input:
-            # Input due at or before the current frame count is never applied
-            # once a frame runs, so it does not end the run.
+            # Input due at or before the current frame is never applied, so it does not end the run.
             due = self._queued_input[0][0] - self.frame_count
             if due > 0:
                 frames = min(frames, due)
@@ -428,11 +420,9 @@ class PyBoy(Execution):
         file_like_object.write(self._machine.save_state())
 
     def state_body(self, state):
-        """The format 15 bytes of a saved state, which are what PyBoy would save.
+        """The PyBoy format 15 bytes of a saved state, for comparing states across builds.
 
-        Takes the bytes of a state for this emulator's cartridge and model,
-        with or without the pyboy-rs section. Two builds that emulate the same
-        way save the same body, so compare bodies across builds.
+        ``state`` is bytes for this cartridge and model, with or without the pyboy-rs section.
         """
         return self._machine.state_body(bytes(state))
 
@@ -448,11 +438,8 @@ class PyBoy(Execution):
     def stop(self, save=True, ram_file=None, rtc_file=None):
         """Stop the emulator, optionally saving cartridge RAM and the clock.
 
-        Streams passed here are written to, and any error is raised after the
-        emulator is marked stopped. The streams given to the constructor are
-        a convenience for ``save=True`` only: PyBoy 2.7.0 never writes to
-        them, so they are used only if they are writable and a read-only one
-        is skipped silently.
+        Defaults to the constructor's streams, skipping read-only ones silently (PyBoy 2.7.0 never writes them).
+        The first write error is raised once the emulator is stopped.
         """
         if self.stopped:
             return
@@ -479,10 +466,8 @@ class PyBoy(Execution):
         finally:
             self.stopped = True
 
-    # Cartridge real-time clock (MBC3 + RTC). The file format is PyBoy 2.7.0's
-    # ``.rtc`` file: a little-endian float64 base timestamp (Unix seconds at
-    # which the clock read zero), a halt byte and a day-carry byte. Latched
-    # register values are not part of the file.
+    # A PyBoy 2.7.0 ``.rtc`` file is a little-endian float64 base timestamp (Unix seconds at which
+    # the clock read zero), a halt byte and a day-carry byte. It does not hold latched registers.
 
     @property
     def has_rtc(self):
@@ -497,12 +482,8 @@ class PyBoy(Execution):
     def rtc_export(self, *, raw=False):
         """Return the ten-byte PyBoy 2.7.0 ``.rtc`` file contents.
 
-        While the clock is locked the stored base timestamp is relative to the fake
-        locked time, so the file written is the host-following equivalent: the
-        registers read the frozen value now and keep counting from the host clock,
-        exactly as after ``unlock_clock``. An unlocked emulator, PyBoy or a real
-        cartridge can load it. ``raw=True`` returns the stored base unchanged, only
-        for fixtures that are imported into a clock locked at the same instant.
+        A locked clock exports the base that continues from its reading on the host clock, as ``unlock_clock`` does.
+        ``raw=True`` returns the stored base, for import into a clock locked at the same instant.
         """
         return self._machine.rtc_export(bool(raw))
 
@@ -516,19 +497,13 @@ class PyBoy(Execution):
             raise RuntimeError('The clock cannot be changed while recording: a replay would not reproduce it')
 
     def rtc_registers(self):
-        """Seconds, minutes, hours, days (0-511), halt and day_carry at the clock's current reading.
-
-        These are derived from the base timestamp and are not the latched values
-        the game reads through the cartridge.
-        """
+        """Current seconds, minutes, hours, days (0-511), halt and day_carry, not the latched values a game reads."""
         return self._machine.rtc_registers()
 
     def set_rtc_registers(self, *, seconds=None, minutes=None, hours=None, days=None, halt=None, day_carry=None):
-        """Set any of the clock registers; omitted ones keep their current value.
+        """Set any of the clock registers. Omitted ones keep their value.
 
-        The clock then reads the requested values at its current reading. While
-        it is halted they become the frozen value. Game writes through the
-        cartridge are exact too and set one register each.
+        On a halted clock the values become the frozen reading.
         """
         self._clock_change_allowed()
         self._machine.rtc_set_registers(seconds, minutes, hours, days, halt, day_carry)
@@ -536,9 +511,7 @@ class PyBoy(Execution):
     def rtc_state(self):
         """Base timestamp (``timezero``), halt, day carry, latch contents and lock status.
 
-        While the clock is halted, ``timezero`` is the base that reads the frozen
-        value at the current clock reading, which is what a ``.rtc`` file or a
-        save state stores."""
+        On a halted clock ``timezero`` is the base that gives the frozen value now, as a save state stores."""
         return self._machine.rtc_state()
 
     def set_rtc_timezero(self, timezero):
@@ -557,14 +530,9 @@ class PyBoy(Execution):
         return self._machine.clock_now()
 
     def lock_clock(self, at=None, follow_frames=False):
-        """Make the cartridge clock deterministic.
+        """Stop reading the host clock: time is ``at`` (Unix seconds, default ``clock_now()``) plus ``advance_clock``.
 
-        While locked, the cartridge never reads the host clock. Time is ``at``
-        (default: the current reading, which is host time if previously
-        unlocked) plus whatever ``advance_clock`` adds and, when
-        ``follow_frames`` is true, 70224 cycles at 4194304 Hz for every frame
-        completed by ``tick``/``run_frame``. Pass ``at`` for runs that must
-        repeat exactly. Locking again replaces the previous lock.
+        ``follow_frames`` adds 70224 cycles at 4194304 Hz per completed frame. Locking again replaces the lock.
         """
         self._clock_change_allowed()
         self._machine.lock_clock(None if at is None else float(at), bool(follow_frames))
@@ -577,8 +545,7 @@ class PyBoy(Execution):
     def clock_lock_state(self):
         """Exact lock fields (base, offset, frames, follow_frames), or None when unlocked.
 
-        Save states do not contain the lock. Store this beside a state to
-        resume a deterministic run exactly.
+        Save states do not contain the lock. Store this beside a state to resume exactly.
         """
         return self._machine.clock_lock_state()
 

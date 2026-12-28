@@ -34,9 +34,8 @@ impl Model {
         }
     }
 
-    /// A reload and an edge on the same cycle take the reload first, then
-    /// count from TMA, as SameBoy runs them within one M-cycle. A count
-    /// before the reload is overwritten.
+    /// On a shared cycle the reload comes first and the edge counts from TMA, as
+    /// in SameBoy. A count before the reload is overwritten.
     fn advance(&mut self, to: i64) {
         while self.time < to {
             self.time += 1;
@@ -285,8 +284,7 @@ fn writes_act_on_the_reload_as_on_hardware() {
     assert!(timer.tick(22));
     timer.set_tima(0x7f);
     assert_eq!(timer.tima, 0x80);
-    // A TMA write before the reload is what it loads, and one in the 4
-    // cycles after it reaches TIMA.
+    // The reload loads a TMA write before it. One in the 4 cycles after it reaches TIMA.
     let mut timer = overflowed();
     timer.tick(17);
     timer.set_tma(0x7e);
