@@ -26,7 +26,7 @@ fn thread_cpu_ns() -> std::io::Result<u64> {
     Ok(time.tv_sec as u64 * 1_000_000_000 + time.tv_nsec as u64)
 }
 
-fn no_progress(error: NoProgress) -> PyErr {
+pub(crate) fn no_progress(error: NoProgress) -> PyErr {
     PyRuntimeError::new_err(format!(
         "CPU made no progress at {:#06x}, opcode {:#04x}",
         error.pc, error.opcode
@@ -70,10 +70,8 @@ impl Emulator {
         })
     }
     fn begin_frame(&mut self, render: bool, sound: bool) {
-        // A sample is written at the head and moves it on, and only this
-        // clear or a state load moves the head back. So if the head has not
-        // moved since the last copy, the whole buffer still equals that copy,
-        // and after the clear it still does up to the new head of 0.
+        // Every sample moves the head on, and only this clear or a state load moves it
+        // back. So an unmoved head means the buffer still equals the last copy.
         let head = self.inner.mb.sound.audiobuffer_head;
         self.audio_copied = (self.audio_copied == Some(head)).then_some(0);
         self.inner.begin_frame(render, sound);
@@ -91,11 +89,9 @@ impl Emulator {
         }
         py.detach(|| self.inner.run_frame()).map_err(no_progress)
     }
-    /// Runs `count` frames the way begin_frame and run_frame do one at a
-    /// time, with one release of the GIL. Only the last frame draws or
-    /// samples sound, and only if asked. A breakpoint stops the run inside
-    /// a frame. Returns the frames completed, so a result below `count`
-    /// leaves the next frame in progress for run_frame to finish.
+    /// Run `count` frames without the GIL. Only the last draws or samples sound, if asked.
+    /// Returns the frames completed. Fewer than `count` means a breakpoint stopped inside
+    /// the next frame, which run_frame finishes.
     fn run_frames(
         &mut self,
         py: Python<'_>,
@@ -291,7 +287,6 @@ impl Emulator {
         PyBytes::new(py, &data)
     }
     fn copy_screen(&self, py: Python<'_>, target: PyBuffer<u32>) -> PyResult<()> {
-        // The Python buffer owns its memory and remains valid after this copy.
         // Convert only on big-endian hosts to preserve the public RGBA format.
         #[cfg(target_endian = "little")]
         {
@@ -319,11 +314,9 @@ impl Emulator {
     fn copy_audio_buffer(&self, py: Python<'_>, target: PyBuffer<u8>) -> PyResult<()> {
         target.copy_from_slice(py, &self.inner.mb.sound.audiobuffer)
     }
-    /// Copy the screen into `screen` and the audio buffer into `audio`, as
-    /// `copy_screen` and `copy_audio_buffer` do, but skip each one that has
-    /// not changed since the last call copied it. `force` copies both. Pass
-    /// the same two buffers every time, since a skipped buffer keeps the
-    /// last copy only if it is the buffer that copy went to.
+    /// Copy the screen and the audio buffer, skipping each one unchanged since the last call
+    /// copied it. `force` copies both. Pass the same two buffers every time, since a skipped
+    /// buffer is left as it is.
     fn refresh(
         &mut self,
         py: Python<'_>,
@@ -372,31 +365,13 @@ impl Emulator {
             .map_err(PyValueError::new_err)
     }
     fn read_bank(&self, bank: i32, address: u16) -> PyResult<u8> {
-        let mb = &self.inner.mb;
         let i = usize::from(address);
-        let value = match address {
-            0..=0x7fff if bank == -1 => mb.bootrom.get(i),
-            0..=0x7fff if bank >= 0 && (bank as usize) < mb.cartridge.rom_count() => {
-                mb.cartridge.rom.get(bank as usize * 16384 + i % 16384)
-            }
-            0x8000..=0x9fff if (0..=i32::from(mb.cgb)).contains(&bank) => {
-                mb.lcd.vram[bank as usize].get(i - 0x8000)
-            }
-            0xa000..=0xbfff if bank >= 0 && (bank as usize) < mb.cartridge.ram_count => {
-                mb.cartridge.ram.get(bank as usize * 8192 + i - 0xa000)
-            }
-            0xc000..=0xdfff if (0..if mb.cgb { 8 } else { 2 }).contains(&bank) => {
-                mb.ram.get(bank as usize * 4096 + i % 4096)
-            }
-            _ => None,
-        };
-        value
-            .copied()
+        self.bank_window(bank, i, i + 1)
+            .map(|window| window[0])
             .ok_or_else(|| PyValueError::new_err("Bank or address out of bounds"))
     }
-    /// The bytes `read_bank(bank, i)` returns for every `i` in `start..stop`, in one call.
-    /// A range inside one bank window is a single copy. Any other range is read byte by
-    /// byte with `read_bank`, so values and errors are exactly the same as the byte path.
+    /// The bytes `read_bank(bank, i)` returns for every `i` in `start..stop`, with the same
+    /// errors. Raises ValueError for an invalid range.
     fn read_bank_bytes<'py>(
         &self,
         py: Python<'py>,
@@ -420,17 +395,17 @@ impl Emulator {
     }
     fn write_bank(&mut self, bank: i32, address: u16, value: u8) -> PyResult<()> {
         self.read_bank(bank, address)?;
+        let place = self.locate(bank, usize::from(address));
         let mb = &mut self.inner.mb;
-        let i = usize::from(address);
-        match address {
-            0..=0x7fff if bank == -1 => mb.bootrom[i] = value,
-            // read_bank checked the bank, and i % 16384 is below 0x4000.
-            0..=0x7fff => mb
+        match place {
+            Some((Region::Boot, at, _)) => mb.bootrom[at] = value,
+            Some((Region::Rom, _, _)) => mb
                 .override_rom(bank as usize, address % 16384, value)
                 .map_err(PyValueError::new_err)?,
-            0x8000..=0x9fff => mb.lcd.vram[bank as usize][i - 0x8000] = value,
-            0xa000..=0xbfff => mb.cartridge.ram[bank as usize * 8192 + i - 0xa000] = value,
-            _ => mb.ram[bank as usize * 4096 + i % 4096] = value,
+            Some((Region::Vram, at, _)) => mb.lcd.vram[bank as usize][at] = value,
+            Some((Region::CartRam, at, _)) => mb.cartridge.ram[at] = value,
+            Some((Region::Ram, at, _)) => mb.ram[at] = value,
+            None => {}
         }
         Ok(())
     }
@@ -447,27 +422,10 @@ impl Emulator {
         }
     }
     fn clear_breakpoint(&mut self) {
-        self.inner.mb.singlestep = false;
-        self.inner.mb.singlestep_latch = false;
-        self.inner.cpu.bail = false;
+        self.inner.clear_breakpoint();
     }
     fn step_instruction(&mut self) -> PyResult<()> {
-        self.inner.mb.singlestep = false;
-        self.inner.cpu.bail = false;
-        self.inner.cpu.tick(&mut self.inner.mb, 4).map_err(|e| {
-            PyRuntimeError::new_err(format!("CPU made no progress at {:#06x}", e.pc))
-        })?;
-        let cycles = self.inner.cpu.cycles;
-        let mb = &mut self.inner.mb;
-        mb.sound.tick(cycles);
-        if mb.serial.tick(cycles) {
-            self.inner.cpu.set_interruptflag(8);
-        }
-        if mb.timer.tick(cycles) {
-            self.inner.cpu.set_interruptflag(4);
-        }
-        self.inner.cpu.set_interruptflag(mb.lcd.tick(cycles));
-        Ok(())
+        self.inner.step_instruction().map_err(no_progress)
     }
     fn save_state<'py>(&mut self, py: Python<'py>) -> PyResult<Bound<'py, PyBytes>> {
         let data = self.inner.save_state().map_err(PyValueError::new_err)?;
@@ -494,12 +452,9 @@ impl Emulator {
     fn rtc_present(&self) -> bool {
         self.inner.mb.cartridge.rtc.is_some()
     }
-    /// The PyBoy 2.7.0 `.rtc` file contents: ten bytes. While the clock is
-    /// locked the default is the host-following equivalent (what `unlock_clock`
-    /// would leave), because the stored base is relative to the fake locked
-    /// time and would read years off anywhere else. `raw` returns the stored
-    /// base as is, for deterministic fixtures that are re-imported into a
-    /// clock locked at the same instant.
+    /// The ten bytes of a PyBoy 2.7.0 `.rtc` file. A locked clock gives the base that
+    /// `unlock_clock` would leave, since its own is relative to the locked time. `raw` gives
+    /// the stored base as is, for import into a clock locked at the same instant.
     #[pyo3(signature = (raw=false))]
     fn rtc_export<'py>(&self, py: Python<'py>, raw: bool) -> PyResult<Bound<'py, PyBytes>> {
         let rtc = self.inner.rtc().map_err(PyValueError::new_err)?;
@@ -713,45 +668,62 @@ impl Emulator {
 }
 
 impl Emulator {
-    /// The contiguous storage `read_bank` reads for `start..stop`, when the whole non-empty
-    /// range falls in one window that `read_bank` maps to consecutive indices. It applies
-    /// the same bank checks as `read_bank`. None means the caller must use the byte path.
+    /// The storage `read_bank` reads for the non-empty `start..stop`, if it is contiguous.
+    /// None means read byte by byte.
     fn bank_window(&self, bank: i32, start: usize, stop: usize) -> Option<&[u8]> {
+        let (region, at, end) = self.locate(bank, start)?;
+        if stop > end {
+            return None;
+        }
         let mb = &self.inner.mb;
-        let last = stop - 1;
-        let within = |low: usize, high: usize| low <= start && last <= high;
-        if within(0, 0x7fff) && bank == -1 {
-            return mb.bootrom.get(start..stop);
-        }
-        if within(0, 0x7fff) && bank >= 0 && (bank as usize) < mb.cartridge.rom_count() {
-            if start / 16384 != last / 16384 {
-                return None;
-            }
-            let base = bank as usize * 16384;
-            return mb
-                .cartridge
-                .rom
-                .get(base + start % 16384..base + last % 16384 + 1);
-        }
-        if within(0x8000, 0x9fff) && (0..=i32::from(mb.cgb)).contains(&bank) {
-            return mb.lcd.vram[bank as usize].get(start - 0x8000..stop - 0x8000);
-        }
-        if within(0xa000, 0xbfff) && bank >= 0 && (bank as usize) < mb.cartridge.ram_count {
-            let base = bank as usize * 8192;
-            return mb
-                .cartridge
-                .ram
-                .get(base + start - 0xa000..base + stop - 0xa000);
-        }
-        if within(0xc000, 0xdfff) && (0..if mb.cgb { 8 } else { 2 }).contains(&bank) {
-            if start / 4096 != last / 4096 {
-                return None;
-            }
-            let base = bank as usize * 4096;
-            return mb.ram.get(base + start % 4096..base + last % 4096 + 1);
-        }
-        None
+        let storage: &[u8] = match region {
+            Region::Boot => &mb.bootrom,
+            Region::Rom => &mb.cartridge.rom,
+            Region::Vram => &mb.lcd.vram[bank as usize],
+            Region::CartRam => &mb.cartridge.ram,
+            Region::Ram => &mb.ram,
+        };
+        storage.get(at..at + stop - start)
     }
+
+    /// The storage behind `address` in `bank`, the offset there, and the address its
+    /// contiguous run ends before. None when the bank or the address is out of bounds.
+    fn locate(&self, bank: i32, address: usize) -> Option<(Region, usize, usize)> {
+        let mb = &self.inner.mb;
+        if bank == -1 && address < 0x8000 {
+            return Some((Region::Boot, address, 0x8000));
+        }
+        let bank = usize::try_from(bank).ok()?;
+        let wram_banks = if mb.cgb { 8 } else { 2 };
+        match address {
+            0..=0x7fff if bank < mb.cartridge.rom_count() => Some((
+                Region::Rom,
+                bank * 16384 + address % 16384,
+                (address | 0x3fff) + 1,
+            )),
+            0x8000..=0x9fff if bank <= usize::from(mb.cgb) => {
+                Some((Region::Vram, address - 0x8000, 0xa000))
+            }
+            0xa000..=0xbfff if bank < mb.cartridge.ram_count => {
+                Some((Region::CartRam, bank * 8192 + address - 0xa000, 0xc000))
+            }
+            0xc000..=0xdfff if bank < wram_banks => Some((
+                Region::Ram,
+                bank * 4096 + address % 4096,
+                (address | 0xfff) + 1,
+            )),
+            _ => None,
+        }
+    }
+}
+
+/// What `Emulator::locate` found an address in.
+enum Region {
+    Boot,
+    Rom,
+    Vram,
+    CartRam,
+    Ram,
 }
 
 #[pyclass(module = "pyboy_rs._native", name = "Sound")]

@@ -2,7 +2,45 @@
 // first fix that PyBoy does not have, and the generator is retired (see
 // docs/compatibility.md).
 // SPDX-License-Identifier: LGPL-3.0-only
-#![allow(unused_parens, unused_assignments, unreachable_code, clippy::all)]
+#![allow(clippy::new_without_default)]
+use crate::state::Codec;
+use std::ops::{Deref, DerefMut};
+
+/// One length counter step. The channel turns off when the counter runs out.
+fn step_length(length_enable: i64, lengthtimer: &mut i64, enable: &mut i64) {
+    if length_enable != 0 && *lengthtimer > 0 {
+        *lengthtimer -= 1;
+        if *lengthtimer == 0 {
+            *enable = 0;
+        }
+    }
+}
+
+/// One envelope step. The envelope stops when the volume would leave 0 to 15.
+fn step_envelope(envelopetimer: &mut i64, volume: &mut i64, direction: i64, pace: i64) {
+    if *envelopetimer == 0 {
+        return;
+    }
+    *envelopetimer -= 1;
+    if *envelopetimer == 0 {
+        let newvolume = *volume + if direction != 0 { direction } else { -1 };
+        if (0..=15).contains(&newvolume) {
+            *envelopetimer = pace;
+            *volume = newvolume;
+        }
+    }
+}
+
+/// The volume, direction and pace that a write to NR12, NR22 or NR42 sets.
+fn split_envelope(val: i64) -> (i64, i64, i64) {
+    ((val >> 4) & 15, (val >> 3) & 1, val & 7)
+}
+
+/// The DAC is off, and the channel with it, at volume 0 with a falling envelope.
+fn dac_off(envelope_volume: i64, envelope_direction: i64) -> bool {
+    envelope_volume == 0 && envelope_direction == 0
+}
+
 #[derive(Debug, Clone)]
 pub struct ToneChannel {
     pub wavetables: Vec<Vec<i64>>,
@@ -21,6 +59,7 @@ pub struct ToneChannel {
     pub waveframe: i64,
     pub volume: i64,
 }
+
 impl ToneChannel {
     pub fn new() -> Self {
         Self {
@@ -46,150 +85,103 @@ impl ToneChannel {
             volume: 0,
         }
     }
-    pub fn getreg(&mut self, reg: i64) -> i64 {
-        if i64::from(reg == 0) != 0 {
-            return 255;
-        } else {
-            if i64::from(reg == 1) != 0 {
-                return ((self.wave_duty << 6) | 63);
-            } else {
-                if i64::from(reg == 2) != 0 {
-                    return (((self.envelope_volume << 4) | (self.envelope_direction << 3))
-                        | self.envelope_pace);
-                } else {
-                    if i64::from(reg == 3) != 0 {
-                        return 255;
-                    } else {
-                        if i64::from(reg == 4) != 0 {
-                            return ((self.length_enable << 6) | 191);
-                        } else {
-                        }
-                    }
+
+    pub fn getreg(&self, reg: i64) -> i64 {
+        match reg {
+            0 | 3 => 255,
+            1 => (self.wave_duty << 6) | 63,
+            2 => (self.envelope_volume << 4) | (self.envelope_direction << 3) | self.envelope_pace,
+            4 => (self.length_enable << 6) | 191,
+            _ => 0,
+        }
+    }
+
+    pub fn setreg(&mut self, reg: i64, val: i64, force_length_timer: i64) {
+        if self.write(reg, val, force_length_timer) {
+            self.trigger();
+        }
+    }
+
+    /// Returns true when the caller must trigger the channel, as the sweep channel's
+    /// trigger does more.
+    fn write(&mut self, reg: i64, val: i64, force_length_timer: i64) -> bool {
+        match reg {
+            1 => {
+                if force_length_timer == 0 {
+                    self.wave_duty = (val >> 6) & 3;
+                }
+                self.init_length_timer = val & 63;
+                self.lengthtimer = 64 - self.init_length_timer;
+            }
+            2 => {
+                (
+                    self.envelope_volume,
+                    self.envelope_direction,
+                    self.envelope_pace,
+                ) = split_envelope(val);
+                if dac_off(self.envelope_volume, self.envelope_direction) {
+                    self.enable = 0;
                 }
             }
-        }
-        0
-    }
-    pub fn setreg(&mut self, reg: i64, val: i64, force_length_timer: i64) -> i64 {
-        if i64::from(reg == 0) != 0 {
-        } else {
-            if i64::from(reg == 1) != 0 {
-                if i64::from(force_length_timer == 0) != 0 {
-                    self.wave_duty = ((val >> 6) & 3);
-                }
-                self.init_length_timer = (val & 63);
-                self.lengthtimer = (64 - self.init_length_timer);
-            } else {
-                if i64::from(reg == 2) != 0 {
-                    self.envelope_volume = ((val >> 4) & 15);
-                    self.envelope_direction = ((val >> 3) & 1);
-                    self.envelope_pace = (val & 7);
-                    if (if i64::from(self.envelope_volume == 0) != 0 {
-                        i64::from(self.envelope_direction == 0)
-                    } else {
-                        i64::from(self.envelope_volume == 0)
-                    }) != 0
-                    {
-                        self.enable = 0;
-                    }
-                } else {
-                    if i64::from(reg == 3) != 0 {
-                        self.sound_period = ((self.sound_period & 1792) | val);
-                        self.period = (4 * (2048 - self.sound_period));
-                    } else {
-                        if i64::from(reg == 4) != 0 {
-                            self.length_enable = ((val >> 6) & 1);
-                            self.sound_period = (((val << 8) & 1792) | (self.sound_period & 255));
-                            self.period = (4 * (2048 - self.sound_period));
-                            if (val & 128) != 0 {
-                                self.trigger();
-                            }
-                        } else {
-                        }
-                    }
-                }
+            3 => self.set_sound_period((self.sound_period & 1792) | val),
+            4 => {
+                self.length_enable = (val >> 6) & 1;
+                self.set_sound_period(((val << 8) & 1792) | (self.sound_period & 255));
+                return val & 128 != 0;
             }
+            _ => {}
         }
-        0
+        false
     }
-    pub fn tick(&mut self, cycles: i64) -> i64 {
+
+    fn set_sound_period(&mut self, sound_period: i64) {
+        self.sound_period = sound_period;
+        self.period = 4 * (2048 - sound_period);
+    }
+
+    pub fn tick(&mut self, cycles: i64) {
         self.periodtimer -= cycles;
-        while i64::from(self.periodtimer <= 0) != 0 {
+        while self.periodtimer <= 0 {
             self.periodtimer += self.period;
-            self.waveframe = ((self.waveframe + 1) % 8);
+            self.waveframe = (self.waveframe + 1) % 8;
         }
-        0
     }
-    pub fn tick_length(&mut self) -> i64 {
-        if (if self.length_enable != 0 {
-            i64::from(self.lengthtimer > 0)
-        } else {
-            self.length_enable
-        }) != 0
-        {
-            self.lengthtimer -= 1;
-            if i64::from(self.lengthtimer == 0) != 0 {
-                self.enable = 0;
-            }
-        }
-        0
+
+    pub fn tick_length(&mut self) {
+        step_length(self.length_enable, &mut self.lengthtimer, &mut self.enable);
     }
-    pub fn tick_envelope(&mut self) -> i64 {
-        let mut newvolume: i64 = 0;
-        if i64::from(self.envelopetimer != 0) != 0 {
-            self.envelopetimer -= 1;
-            if i64::from(self.envelopetimer == 0) != 0 {
-                newvolume = (self.volume
-                    + (if self.envelope_direction != 0 {
-                        self.envelope_direction
-                    } else {
-                        (-1)
-                    }));
-                if (if i64::from(newvolume < 0) != 0 {
-                    i64::from(newvolume < 0)
-                } else {
-                    i64::from(newvolume > 15)
-                }) != 0
-                {
-                    self.envelopetimer = 0;
-                } else {
-                    self.envelopetimer = self.envelope_pace;
-                    self.volume = newvolume;
-                }
-            }
-        }
-        0
+
+    pub fn tick_envelope(&mut self) {
+        step_envelope(
+            &mut self.envelopetimer,
+            &mut self.volume,
+            self.envelope_direction,
+            self.envelope_pace,
+        );
     }
-    pub fn sample(&mut self) -> i64 {
+
+    pub fn sample(&self) -> i64 {
         if self.enable != 0 {
-            return (self.volume
-                * self.wavetables[(self.wave_duty) as usize][(self.waveframe) as usize]);
+            self.volume * self.wavetables[self.wave_duty as usize][self.waveframe as usize]
         } else {
-            return 0;
+            0
         }
-        0
     }
-    pub fn trigger(&mut self) -> i64 {
+
+    pub fn trigger(&mut self) {
         self.enable = 2;
-        self.lengthtimer = (if self.lengthtimer != 0 {
-            self.lengthtimer
-        } else {
-            64
-        });
+        if self.lengthtimer == 0 {
+            self.lengthtimer = 64;
+        }
         self.periodtimer = self.period;
         self.envelopetimer = self.envelope_pace;
         self.volume = self.envelope_volume;
-        if (if i64::from(self.envelope_direction == 0) != 0 {
-            i64::from(self.envelope_volume == 0)
-        } else {
-            i64::from(self.envelope_direction == 0)
-        }) != 0
-        {
+        if dac_off(self.envelope_volume, self.envelope_direction) {
             self.enable = 0;
         }
-        0
     }
-    pub fn codec(&mut self, codec: &mut crate::state::Codec) -> Result<(), &'static str> {
+
+    pub fn codec(&mut self, codec: &mut Codec) -> Result<(), &'static str> {
         codec.int(&mut self.wave_duty, 1)?;
         codec.int(&mut self.init_length_timer, 1)?;
         codec.int(&mut self.envelope_volume, 1)?;
@@ -207,23 +199,11 @@ impl ToneChannel {
         Ok(())
     }
 }
+
+/// The tone channel with a period sweep. It derefs to `tone`, as PyBoy's class inherits it.
 #[derive(Debug, Clone)]
 pub struct SweepChannel {
-    pub wavetables: Vec<Vec<i64>>,
-    pub wave_duty: i64,
-    pub init_length_timer: i64,
-    pub envelope_volume: i64,
-    pub envelope_direction: i64,
-    pub envelope_pace: i64,
-    pub sound_period: i64,
-    pub length_enable: i64,
-    pub enable: i64,
-    pub lengthtimer: i64,
-    pub envelopetimer: i64,
-    pub periodtimer: i64,
-    pub period: i64,
-    pub waveframe: i64,
-    pub volume: i64,
+    pub tone: ToneChannel,
     pub sweep_pace: i64,
     pub sweep_direction: i64,
     pub sweep_magnitude: i64,
@@ -231,29 +211,26 @@ pub struct SweepChannel {
     pub sweepenable: i64,
     pub shadow: i64,
 }
+
+impl Deref for SweepChannel {
+    type Target = ToneChannel;
+    #[inline(always)]
+    fn deref(&self) -> &ToneChannel {
+        &self.tone
+    }
+}
+
+impl DerefMut for SweepChannel {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut ToneChannel {
+        &mut self.tone
+    }
+}
+
 impl SweepChannel {
     pub fn new() -> Self {
         Self {
-            wavetables: vec![
-                vec![0, 0, 0, 0, 0, 0, 0, 1],
-                vec![1, 0, 0, 0, 0, 0, 0, 1],
-                vec![1, 0, 0, 0, 0, 1, 1, 1],
-                vec![0, 1, 1, 1, 1, 1, 1, 0],
-            ],
-            wave_duty: 0,
-            init_length_timer: 0,
-            envelope_volume: 0,
-            envelope_direction: 0,
-            envelope_pace: 0,
-            sound_period: 0,
-            length_enable: 0,
-            enable: 0,
-            lengthtimer: 64,
-            envelopetimer: 0,
-            periodtimer: 0,
-            period: 4,
-            waveframe: 0,
-            volume: 0,
+            tone: ToneChannel::new(),
             sweep_pace: 0,
             sweep_direction: 0,
             sweep_magnitude: 0,
@@ -262,302 +239,71 @@ impl SweepChannel {
             shadow: 0,
         }
     }
-    pub fn getreg(&mut self, reg: i64) -> i64 {
-        if i64::from(reg == 0) != 0 {
-            return ((((self.sweep_pace << 4) | (self.sweep_direction << 3))
-                | self.sweep_magnitude)
-                | 128);
+
+    pub fn getreg(&self, reg: i64) -> i64 {
+        if reg == 0 {
+            (self.sweep_pace << 4) | (self.sweep_direction << 3) | self.sweep_magnitude | 128
         } else {
-            return self.tone_getreg(reg);
+            self.tone.getreg(reg)
         }
-        0
     }
-    pub fn setreg(&mut self, reg: i64, val: i64, force_length_timer: i64) -> i64 {
-        if i64::from(reg == 0) != 0 {
-            self.sweep_pace = ((val >> 4) & 7);
-            self.sweep_direction = ((val >> 3) & 1);
-            self.sweep_magnitude = (val & 7);
-        } else {
-            self.tone_setreg(reg, val, force_length_timer);
+
+    pub fn setreg(&mut self, reg: i64, val: i64, force_length_timer: i64) {
+        if reg == 0 {
+            self.sweep_pace = (val >> 4) & 7;
+            self.sweep_direction = (val >> 3) & 1;
+            self.sweep_magnitude = val & 7;
+        } else if self.tone.write(reg, val, force_length_timer) {
+            self.trigger();
         }
-        0
     }
-    pub fn tick(&mut self, cycles: i64) -> i64 {
-        self.periodtimer -= cycles;
-        while i64::from(self.periodtimer <= 0) != 0 {
-            self.periodtimer += self.period;
-            self.waveframe = ((self.waveframe + 1) % 8);
-        }
-        0
-    }
-    pub fn tick_length(&mut self) -> i64 {
-        if (if self.length_enable != 0 {
-            i64::from(self.lengthtimer > 0)
-        } else {
-            self.length_enable
-        }) != 0
-        {
-            self.lengthtimer -= 1;
-            if i64::from(self.lengthtimer == 0) != 0 {
-                self.enable = 0;
-            }
-        }
-        0
-    }
-    pub fn tick_envelope(&mut self) -> i64 {
-        let mut newvolume: i64 = 0;
-        if i64::from(self.envelopetimer != 0) != 0 {
-            self.envelopetimer -= 1;
-            if i64::from(self.envelopetimer == 0) != 0 {
-                newvolume = (self.volume
-                    + (if self.envelope_direction != 0 {
-                        self.envelope_direction
-                    } else {
-                        (-1)
-                    }));
-                if (if i64::from(newvolume < 0) != 0 {
-                    i64::from(newvolume < 0)
-                } else {
-                    i64::from(newvolume > 15)
-                }) != 0
-                {
-                    self.envelopetimer = 0;
-                } else {
-                    self.envelopetimer = self.envelope_pace;
-                    self.volume = newvolume;
-                }
-            }
-        }
-        0
-    }
-    pub fn sample(&mut self) -> i64 {
-        if self.enable != 0 {
-            return (self.volume
-                * self.wavetables[(self.wave_duty) as usize][(self.waveframe) as usize]);
-        } else {
-            return 0;
-        }
-        0
-    }
-    pub fn trigger(&mut self) -> i64 {
-        self.tone_trigger();
+
+    pub fn trigger(&mut self) {
+        self.tone.trigger();
         if self.enable != 0 {
             self.enable = 1;
         }
         self.shadow = self.sound_period;
         self.sweeptimer = self.sweep_pace;
-        self.sweepenable = i64::from(
-            (if self.sweep_pace != 0 {
-                self.sweep_pace
-            } else {
-                self.sweep_magnitude
-            }) != 0,
-        );
+        self.sweepenable = i64::from(self.sweep_pace != 0 || self.sweep_magnitude != 0);
         if self.sweep_magnitude != 0 {
-            self.sweep(0);
+            self.sweep(false);
         }
-        0
     }
-    pub fn tick_sweep(&mut self) -> i64 {
-        if (if self.sweepenable != 0 {
-            self.sweep_pace
-        } else {
-            self.sweepenable
-        }) != 0
-        {
+
+    pub fn tick_sweep(&mut self) {
+        if self.sweepenable != 0 && self.sweep_pace != 0 {
             self.sweeptimer -= 1;
-            if i64::from(self.sweeptimer == 0) != 0 {
-                if self.sweep(1) != 0 {
-                    self.sweeptimer = self.sweep_pace;
-                    self.sweep(0);
-                }
+            if self.sweeptimer == 0 && self.sweep(true) {
+                self.sweeptimer = self.sweep_pace;
+                self.sweep(false);
             }
         }
-        0
     }
-    pub fn sweep(&mut self, save: i64) -> i64 {
-        let mut newper: i64 = 0;
-        if i64::from(self.sweep_direction == 0) != 0 {
-            newper = (self.shadow + (self.shadow >> self.sweep_magnitude));
+
+    /// Works out the next period, and turns the channel off when it is above 2047.
+    /// Returns true when `save` stored it.
+    pub fn sweep(&mut self, save: bool) -> bool {
+        let change = self.shadow >> self.sweep_magnitude;
+        let newper = if self.sweep_direction == 0 {
+            self.shadow + change
         } else {
-            newper = (self.shadow - (self.shadow >> self.sweep_magnitude));
-        }
-        if i64::from(newper >= 2048) != 0 {
+            self.shadow - change
+        };
+        if newper >= 2048 {
             self.enable = 0;
-            return 0;
-        } else {
-            if (if save != 0 {
-                self.sweep_magnitude
-            } else {
-                save
-            }) != 0
-            {
-                self.sound_period = newper;
-                self.shadow = newper;
-                self.period = (4 * (2048 - self.sound_period));
-                return 1;
-            }
+            return false;
         }
-        0
-    }
-    pub fn tone_getreg(&mut self, reg: i64) -> i64 {
-        if i64::from(reg == 0) != 0 {
-            return 255;
-        } else {
-            if i64::from(reg == 1) != 0 {
-                return ((self.wave_duty << 6) | 63);
-            } else {
-                if i64::from(reg == 2) != 0 {
-                    return (((self.envelope_volume << 4) | (self.envelope_direction << 3))
-                        | self.envelope_pace);
-                } else {
-                    if i64::from(reg == 3) != 0 {
-                        return 255;
-                    } else {
-                        if i64::from(reg == 4) != 0 {
-                            return ((self.length_enable << 6) | 191);
-                        } else {
-                        }
-                    }
-                }
-            }
+        let stored = save && self.sweep_magnitude != 0;
+        if stored {
+            self.shadow = newper;
+            self.tone.set_sound_period(newper);
         }
-        0
+        stored
     }
-    pub fn tone_setreg(&mut self, reg: i64, val: i64, force_length_timer: i64) -> i64 {
-        if i64::from(reg == 0) != 0 {
-        } else {
-            if i64::from(reg == 1) != 0 {
-                if i64::from(force_length_timer == 0) != 0 {
-                    self.wave_duty = ((val >> 6) & 3);
-                }
-                self.init_length_timer = (val & 63);
-                self.lengthtimer = (64 - self.init_length_timer);
-            } else {
-                if i64::from(reg == 2) != 0 {
-                    self.envelope_volume = ((val >> 4) & 15);
-                    self.envelope_direction = ((val >> 3) & 1);
-                    self.envelope_pace = (val & 7);
-                    if (if i64::from(self.envelope_volume == 0) != 0 {
-                        i64::from(self.envelope_direction == 0)
-                    } else {
-                        i64::from(self.envelope_volume == 0)
-                    }) != 0
-                    {
-                        self.enable = 0;
-                    }
-                } else {
-                    if i64::from(reg == 3) != 0 {
-                        self.sound_period = ((self.sound_period & 1792) | val);
-                        self.period = (4 * (2048 - self.sound_period));
-                    } else {
-                        if i64::from(reg == 4) != 0 {
-                            self.length_enable = ((val >> 6) & 1);
-                            self.sound_period = (((val << 8) & 1792) | (self.sound_period & 255));
-                            self.period = (4 * (2048 - self.sound_period));
-                            if (val & 128) != 0 {
-                                self.trigger();
-                            }
-                        } else {
-                        }
-                    }
-                }
-            }
-        }
-        0
-    }
-    pub fn tone_tick(&mut self, cycles: i64) -> i64 {
-        self.periodtimer -= cycles;
-        while i64::from(self.periodtimer <= 0) != 0 {
-            self.periodtimer += self.period;
-            self.waveframe = ((self.waveframe + 1) % 8);
-        }
-        0
-    }
-    pub fn tone_tick_length(&mut self) -> i64 {
-        if (if self.length_enable != 0 {
-            i64::from(self.lengthtimer > 0)
-        } else {
-            self.length_enable
-        }) != 0
-        {
-            self.lengthtimer -= 1;
-            if i64::from(self.lengthtimer == 0) != 0 {
-                self.enable = 0;
-            }
-        }
-        0
-    }
-    pub fn tone_tick_envelope(&mut self) -> i64 {
-        let mut newvolume: i64 = 0;
-        if i64::from(self.envelopetimer != 0) != 0 {
-            self.envelopetimer -= 1;
-            if i64::from(self.envelopetimer == 0) != 0 {
-                newvolume = (self.volume
-                    + (if self.envelope_direction != 0 {
-                        self.envelope_direction
-                    } else {
-                        (-1)
-                    }));
-                if (if i64::from(newvolume < 0) != 0 {
-                    i64::from(newvolume < 0)
-                } else {
-                    i64::from(newvolume > 15)
-                }) != 0
-                {
-                    self.envelopetimer = 0;
-                } else {
-                    self.envelopetimer = self.envelope_pace;
-                    self.volume = newvolume;
-                }
-            }
-        }
-        0
-    }
-    pub fn tone_sample(&mut self) -> i64 {
-        if self.enable != 0 {
-            return (self.volume
-                * self.wavetables[(self.wave_duty) as usize][(self.waveframe) as usize]);
-        } else {
-            return 0;
-        }
-        0
-    }
-    pub fn tone_trigger(&mut self) -> i64 {
-        self.enable = 2;
-        self.lengthtimer = (if self.lengthtimer != 0 {
-            self.lengthtimer
-        } else {
-            64
-        });
-        self.periodtimer = self.period;
-        self.envelopetimer = self.envelope_pace;
-        self.volume = self.envelope_volume;
-        if (if i64::from(self.envelope_direction == 0) != 0 {
-            i64::from(self.envelope_volume == 0)
-        } else {
-            i64::from(self.envelope_direction == 0)
-        }) != 0
-        {
-            self.enable = 0;
-        }
-        0
-    }
-    pub fn codec(&mut self, codec: &mut crate::state::Codec) -> Result<(), &'static str> {
-        codec.int(&mut self.wave_duty, 1)?;
-        codec.int(&mut self.init_length_timer, 1)?;
-        codec.int(&mut self.envelope_volume, 1)?;
-        codec.int(&mut self.envelope_direction, 1)?;
-        codec.int(&mut self.envelope_pace, 1)?;
-        codec.int(&mut self.sound_period, 2)?;
-        codec.int(&mut self.length_enable, 1)?;
-        codec.int(&mut self.enable, 1)?;
-        codec.int(&mut self.lengthtimer, 8)?;
-        codec.int(&mut self.envelopetimer, 8)?;
-        codec.int(&mut self.periodtimer, 8)?;
-        codec.int(&mut self.period, 8)?;
-        codec.int(&mut self.waveframe, 8)?;
-        codec.int(&mut self.volume, 8)?;
+
+    pub fn codec(&mut self, codec: &mut Codec) -> Result<(), &'static str> {
+        self.tone.codec(codec)?;
         codec.int(&mut self.sweep_pace, 1)?;
         codec.int(&mut self.sweep_direction, 1)?;
         codec.int(&mut self.sweep_magnitude, 1)?;
@@ -567,6 +313,7 @@ impl SweepChannel {
         Ok(())
     }
 }
+
 #[derive(Debug, Clone)]
 pub struct WaveChannel {
     pub wavetable: Vec<i64>,
@@ -583,11 +330,12 @@ pub struct WaveChannel {
     pub waveframe: i64,
     pub volumeshift: i64,
 }
+
 impl WaveChannel {
     pub fn new(cgb: i64) -> Self {
         Self {
             wavetable: vec![255; 16],
-            cgb: cgb,
+            cgb,
             dacpow: 0,
             init_length_timer: 0,
             volreg: 0,
@@ -601,161 +349,110 @@ impl WaveChannel {
             volumeshift: 0,
         }
     }
-    pub fn getreg(&mut self, reg: i64) -> i64 {
-        if i64::from(reg == 0) != 0 {
-            return ((self.dacpow << 7) | 127);
-        } else {
-            if i64::from(reg == 1) != 0 {
-                return 255;
-            } else {
-                if i64::from(reg == 2) != 0 {
-                    return ((self.volreg << 5) | 159);
-                } else {
-                    if i64::from(reg == 3) != 0 {
-                        return 255;
-                    } else {
-                        if i64::from(reg == 4) != 0 {
-                            return ((self.length_enable << 6) | 191);
-                        } else {
-                        }
-                    }
+
+    pub fn getreg(&self, reg: i64) -> i64 {
+        match reg {
+            0 => (self.dacpow << 7) | 127,
+            1 | 3 => 255,
+            2 => (self.volreg << 5) | 159,
+            4 => (self.length_enable << 6) | 191,
+            _ => 0,
+        }
+    }
+
+    pub fn setreg(&mut self, reg: i64, val: i64) {
+        match reg {
+            0 => {
+                self.dacpow = (val >> 7) & 1;
+                if self.dacpow == 0 {
+                    self.enable = 0;
                 }
             }
-        }
-        0
-    }
-    pub fn setreg(&mut self, reg: i64, val: i64) -> i64 {
-        if i64::from(reg == 0) != 0 {
-            self.dacpow = ((val >> 7) & 1);
-            if i64::from(self.dacpow == 0) != 0 {
-                self.enable = 0;
-            }
-        } else {
-            if i64::from(reg == 1) != 0 {
+            1 => {
                 self.init_length_timer = val;
-                self.lengthtimer = (256 - self.init_length_timer);
-            } else {
-                if i64::from(reg == 2) != 0 {
-                    self.volreg = ((val >> 5) & 3);
-                    if i64::from(self.volreg > 0) != 0 {
-                        self.volumeshift = (self.volreg - 1);
-                    } else {
-                        self.volumeshift = 4;
-                    }
-                } else {
-                    if i64::from(reg == 3) != 0 {
-                        self.sound_period = ((self.sound_period & 1792) + val);
-                        self.period = (2 * (2048 - self.sound_period));
-                    } else {
-                        if i64::from(reg == 4) != 0 {
-                            self.length_enable = ((val >> 6) & 1);
-                            self.sound_period = (((val << 8) & 1792) + (self.sound_period & 255));
-                            self.period = (2 * (2048 - self.sound_period));
-                            if (val & 128) != 0 {
-                                self.trigger();
-                            }
-                        } else {
-                        }
-                    }
+                self.lengthtimer = 256 - self.init_length_timer;
+            }
+            2 => {
+                self.volreg = (val >> 5) & 3;
+                self.volumeshift = if self.volreg > 0 { self.volreg - 1 } else { 4 };
+            }
+            3 => self.set_sound_period((self.sound_period & 1792) | val),
+            4 => {
+                self.length_enable = (val >> 6) & 1;
+                self.set_sound_period(((val << 8) & 1792) | (self.sound_period & 255));
+                if val & 128 != 0 {
+                    self.trigger();
                 }
             }
+            _ => {}
         }
-        0
     }
-    pub fn getwavebyte(&mut self, offset: i64) -> i64 {
-        if self.enable != 0 {
-            // On CGB the access goes to the byte holding the sample the
-            // channel is playing. There are 32 samples, two to a byte.
-            if self.cgb != 0 {
-                return self.wavetable[(self.waveframe / 2) as usize];
-            } else {
-                return 255;
-            }
+
+    fn set_sound_period(&mut self, sound_period: i64) {
+        self.sound_period = sound_period;
+        self.period = 2 * (2048 - sound_period);
+    }
+
+    /// The wave RAM byte an access reaches, if any. While the channel plays, CGB
+    /// reaches the byte of the current sample, two to a byte, and DMG reaches none.
+    fn wave_index(&self, offset: i64) -> Option<usize> {
+        if self.enable == 0 {
+            Some(offset as usize)
+        } else if self.cgb != 0 {
+            Some((self.waveframe / 2) as usize)
         } else {
-            return self.wavetable[(offset) as usize];
+            None
         }
-        0
     }
-    pub fn setwavebyte(&mut self, offset: i64, value: i64) -> i64 {
-        if self.enable != 0 {
-            if self.cgb != 0 {
-                self.wavetable[(self.waveframe / 2) as usize] = value;
-            } else {
-            }
-        } else {
-            self.wavetable[(offset) as usize] = value;
+
+    pub fn getwavebyte(&self, offset: i64) -> i64 {
+        self.wave_index(offset)
+            .map_or(255, |index| self.wavetable[index])
+    }
+
+    pub fn setwavebyte(&mut self, offset: i64, value: i64) {
+        if let Some(index) = self.wave_index(offset) {
+            self.wavetable[index] = value;
         }
-        0
     }
-    pub fn tick(&mut self, cycles: i64) -> i64 {
+
+    pub fn tick(&mut self, cycles: i64) {
         self.periodtimer -= cycles;
-        while i64::from(self.periodtimer <= 0) != 0 {
+        while self.periodtimer <= 0 {
             self.periodtimer += self.period;
-            self.waveframe += 1;
-            self.waveframe %= 32;
+            self.waveframe = (self.waveframe + 1) % 32;
         }
-        0
     }
-    pub fn tick_length(&mut self) -> i64 {
-        if (if self.length_enable != 0 {
-            i64::from(self.lengthtimer > 0)
-        } else {
-            self.length_enable
-        }) != 0
-        {
-            self.lengthtimer -= 1;
-            if i64::from(self.lengthtimer == 0) != 0 {
-                self.enable = 0;
-            }
-        }
-        0
+
+    pub fn tick_length(&mut self) {
+        step_length(self.length_enable, &mut self.lengthtimer, &mut self.enable);
     }
-    pub fn sample(&mut self) -> i64 {
-        let mut sample: i64 = 0;
-        if (if self.enable != 0 {
-            self.dacpow
-        } else {
-            self.enable
-        }) != 0
-        {
-            sample = self.wavetable[(self.waveframe / 2) as usize];
-            if i64::from((self.waveframe % 2) == 1) != 0 {
-                sample >>= 4;
-            }
-            sample &= 15;
-            return (sample >> self.volumeshift);
-        } else {
+
+    pub fn sample(&self) -> i64 {
+        if self.enable == 0 || self.dacpow == 0 {
             return 0;
         }
-        0
-    }
-    pub fn trigger(&mut self) -> i64 {
-        self.enable = (if self.dacpow != 0 { 4 } else { 0 });
-        self.lengthtimer = (if self.lengthtimer != 0 {
-            self.lengthtimer
+        let byte = self.wavetable[(self.waveframe / 2) as usize];
+        let sample = if self.waveframe % 2 == 1 {
+            byte >> 4
         } else {
-            256
-        });
-        self.periodtimer = self.period;
-        0
+            byte
+        };
+        (sample & 15) >> self.volumeshift
     }
-    pub fn codec(&mut self, codec: &mut crate::state::Codec) -> Result<(), &'static str> {
-        codec.int(&mut self.wavetable[0], 1)?;
-        codec.int(&mut self.wavetable[1], 1)?;
-        codec.int(&mut self.wavetable[2], 1)?;
-        codec.int(&mut self.wavetable[3], 1)?;
-        codec.int(&mut self.wavetable[4], 1)?;
-        codec.int(&mut self.wavetable[5], 1)?;
-        codec.int(&mut self.wavetable[6], 1)?;
-        codec.int(&mut self.wavetable[7], 1)?;
-        codec.int(&mut self.wavetable[8], 1)?;
-        codec.int(&mut self.wavetable[9], 1)?;
-        codec.int(&mut self.wavetable[10], 1)?;
-        codec.int(&mut self.wavetable[11], 1)?;
-        codec.int(&mut self.wavetable[12], 1)?;
-        codec.int(&mut self.wavetable[13], 1)?;
-        codec.int(&mut self.wavetable[14], 1)?;
-        codec.int(&mut self.wavetable[15], 1)?;
+
+    pub fn trigger(&mut self) {
+        self.enable = if self.dacpow != 0 { 4 } else { 0 };
+        if self.lengthtimer == 0 {
+            self.lengthtimer = 256;
+        }
+        self.periodtimer = self.period;
+    }
+
+    pub fn codec(&mut self, codec: &mut Codec) -> Result<(), &'static str> {
+        for byte in &mut self.wavetable[..16] {
+            codec.int(byte, 1)?;
+        }
         codec.int(&mut self.dacpow, 1)?;
         codec.int(&mut self.init_length_timer, 1)?;
         codec.int(&mut self.volreg, 1)?;
@@ -770,6 +467,7 @@ impl WaveChannel {
         Ok(())
     }
 }
+
 #[derive(Debug, Clone)]
 pub struct NoiseChannel {
     pub divtable: Vec<i64>,
@@ -790,6 +488,7 @@ pub struct NoiseChannel {
     pub lfsrfeed: i64,
     pub volume: i64,
 }
+
 impl NoiseChannel {
     pub fn new() -> Self {
         Self {
@@ -808,165 +507,104 @@ impl NoiseChannel {
             envelopetimer: 0,
             period: 8,
             shiftregister: 1,
-            lfsrfeed: 16384,
+            lfsrfeed: 0x4000,
             volume: 0,
         }
     }
-    pub fn getreg(&mut self, reg: i64) -> i64 {
-        if i64::from(reg == 0) != 0 {
-            return 255;
-        } else {
-            if i64::from(reg == 1) != 0 {
-                return 255;
-            } else {
-                if i64::from(reg == 2) != 0 {
-                    return (((self.envelope_volume << 4) | (self.envelope_direction << 3))
-                        | self.envelope_pace);
-                } else {
-                    if i64::from(reg == 3) != 0 {
-                        return (((self.clkpow << 4) | (self.regwid << 3)) | self.clkdiv);
-                    } else {
-                        if i64::from(reg == 4) != 0 {
-                            return ((self.length_enable << 6) | 191);
-                        } else {
-                        }
-                    }
+
+    pub fn getreg(&self, reg: i64) -> i64 {
+        match reg {
+            0 | 1 => 255,
+            2 => (self.envelope_volume << 4) | (self.envelope_direction << 3) | self.envelope_pace,
+            3 => (self.clkpow << 4) | (self.regwid << 3) | self.clkdiv,
+            4 => (self.length_enable << 6) | 191,
+            _ => 0,
+        }
+    }
+
+    pub fn setreg(&mut self, reg: i64, val: i64) {
+        match reg {
+            1 => {
+                self.init_length_timer = val & 63;
+                self.lengthtimer = 64 - self.init_length_timer;
+            }
+            2 => {
+                (
+                    self.envelope_volume,
+                    self.envelope_direction,
+                    self.envelope_pace,
+                ) = split_envelope(val);
+                if dac_off(self.envelope_volume, self.envelope_direction) {
+                    self.enable = 0;
                 }
             }
-        }
-        0
-    }
-    pub fn setreg(&mut self, reg: i64, val: i64) -> i64 {
-        if i64::from(reg == 0) != 0 {
-            return 0;
-        } else {
-            if i64::from(reg == 1) != 0 {
-                self.init_length_timer = (val & 63);
-                self.lengthtimer = (64 - self.init_length_timer);
-            } else {
-                if i64::from(reg == 2) != 0 {
-                    self.envelope_volume = ((val >> 4) & 15);
-                    self.envelope_direction = ((val >> 3) & 1);
-                    self.envelope_pace = (val & 7);
-                    if (if i64::from(self.envelope_volume == 0) != 0 {
-                        i64::from(self.envelope_direction == 0)
-                    } else {
-                        i64::from(self.envelope_volume == 0)
-                    }) != 0
-                    {
-                        self.enable = 0;
-                    }
-                } else {
-                    if i64::from(reg == 3) != 0 {
-                        self.clkpow = ((val >> 4) & 15);
-                        self.regwid = ((val >> 3) & 1);
-                        self.clkdiv = (val & 7);
-                        self.period = (self.divtable[(self.clkdiv) as usize] << self.clkpow);
-                        self.lfsrfeed = (if self.regwid != 0 { 16448 } else { 16384 });
-                    } else {
-                        if i64::from(reg == 4) != 0 {
-                            self.length_enable = ((val >> 6) & 1);
-                            if (val & 128) != 0 {
-                                self.trigger();
-                            }
-                        } else {
-                        }
-                    }
+            3 => {
+                self.clkpow = (val >> 4) & 15;
+                self.regwid = (val >> 3) & 1;
+                self.clkdiv = val & 7;
+                self.period = self.divtable[self.clkdiv as usize] << self.clkpow;
+                self.lfsrfeed = if self.regwid != 0 { 0x4040 } else { 0x4000 };
+            }
+            4 => {
+                self.length_enable = (val >> 6) & 1;
+                if val & 128 != 0 {
+                    self.trigger();
                 }
             }
+            _ => {}
         }
-        0
     }
-    pub fn tick(&mut self, cycles: i64) -> i64 {
-        let mut tap: i64 = 0;
+
+    pub fn tick(&mut self, cycles: i64) {
         self.periodtimer -= cycles;
-        while i64::from(self.periodtimer <= 0) != 0 {
+        while self.periodtimer <= 0 {
             self.periodtimer += self.period;
-            tap = self.shiftregister;
+            let old = self.shiftregister;
             self.shiftregister >>= 1;
-            tap ^= self.shiftregister;
-            if (tap & 1) != 0 {
+            if (old ^ self.shiftregister) & 1 != 0 {
                 self.shiftregister |= self.lfsrfeed;
             } else {
-                self.shiftregister &= (!self.lfsrfeed);
+                self.shiftregister &= !self.lfsrfeed;
             }
         }
-        0
     }
-    pub fn tick_length(&mut self) -> i64 {
-        if (if self.length_enable != 0 {
-            i64::from(self.lengthtimer > 0)
+
+    pub fn tick_length(&mut self) {
+        step_length(self.length_enable, &mut self.lengthtimer, &mut self.enable);
+    }
+
+    pub fn tick_envelope(&mut self) {
+        step_envelope(
+            &mut self.envelopetimer,
+            &mut self.volume,
+            self.envelope_direction,
+            self.envelope_pace,
+        );
+    }
+
+    pub fn sample(&self) -> i64 {
+        if self.enable != 0 && self.shiftregister & 1 == 0 {
+            self.volume
         } else {
-            self.length_enable
-        }) != 0
-        {
-            self.lengthtimer -= 1;
-            if i64::from(self.lengthtimer == 0) != 0 {
-                self.enable = 0;
-            }
+            0
         }
-        0
     }
-    pub fn tick_envelope(&mut self) -> i64 {
-        let mut newvolume: i64 = 0;
-        if i64::from(self.envelopetimer != 0) != 0 {
-            self.envelopetimer -= 1;
-            if i64::from(self.envelopetimer == 0) != 0 {
-                newvolume = (self.volume
-                    + (if self.envelope_direction != 0 {
-                        self.envelope_direction
-                    } else {
-                        (-1)
-                    }));
-                if (if i64::from(newvolume < 0) != 0 {
-                    i64::from(newvolume < 0)
-                } else {
-                    i64::from(newvolume > 15)
-                }) != 0
-                {
-                    self.envelopetimer = 0;
-                } else {
-                    self.envelopetimer = self.envelope_pace;
-                    self.volume = newvolume;
-                }
-            }
-        }
-        0
-    }
-    pub fn sample(&mut self) -> i64 {
-        if self.enable != 0 {
-            return (if i64::from((self.shiftregister & 1) == 0) != 0 {
-                self.volume
-            } else {
-                0
-            });
-        } else {
-            return 0;
-        }
-        0
-    }
-    pub fn trigger(&mut self) -> i64 {
+
+    pub fn trigger(&mut self) {
         self.enable = 8;
-        self.lengthtimer = (if self.lengthtimer != 0 {
-            self.lengthtimer
-        } else {
-            64
-        });
+        if self.lengthtimer == 0 {
+            self.lengthtimer = 64;
+        }
         self.periodtimer = self.period;
         self.envelopetimer = self.envelope_pace;
         self.volume = self.envelope_volume;
-        self.shiftregister = 32767;
-        if (if i64::from(self.envelope_direction == 0) != 0 {
-            i64::from(self.envelope_volume == 0)
-        } else {
-            i64::from(self.envelope_direction == 0)
-        }) != 0
-        {
+        self.shiftregister = 0x7fff;
+        if dac_off(self.envelope_volume, self.envelope_direction) {
             self.enable = 0;
         }
-        0
     }
-    pub fn codec(&mut self, codec: &mut crate::state::Codec) -> Result<(), &'static str> {
+
+    pub fn codec(&mut self, codec: &mut Codec) -> Result<(), &'static str> {
         codec.int(&mut self.init_length_timer, 1)?;
         codec.int(&mut self.envelope_volume, 1)?;
         codec.int(&mut self.envelope_direction, 1)?;

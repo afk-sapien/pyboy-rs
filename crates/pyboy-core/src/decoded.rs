@@ -1,23 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
-//! Instructions decoded once per ROM byte, for code that runs from ROM.
+//! Instructions decoded once per ROM offset, for code that runs from ROM.
 //!
-//! `Cpu::fetch_and_execute` reads three bytes at the program counter and
-//! decodes them on every instruction. When `Bus::fetch` reads those bytes
-//! straight from the ROM at some offset, the decoded instruction depends only
-//! on the ROM bytes from that offset, so it can be kept per offset. It stays
-//! valid until the ROM bytes change, which `Rom::generation` tracks. A write
-//! of one byte through `DecodedRom::write` drops only the entries that read
-//! it, and any other change starts the table over. A bank switch only maps
-//! other offsets, so it needs no invalidation here.
+//! Entries stay valid until the ROM bytes change, which `Rom::generation`
+//! tracks. A bank switch only maps other offsets, so it drops nothing.
 use crate::cartridge::Rom;
 use crate::opcodes::OPCODE_LENGTHS;
 
 /// Set in every decoded entry, so a zero entry is one not decoded yet.
 const DECODED: u32 = 1 << 31;
 
-/// Decode the three bytes `Bus::fetch` returns into the opcode and operand
-/// `Cpu::fetch_and_execute` passes to `opcodes::execute`.
-#[inline]
+/// The opcode and operand for `opcodes::execute`.
+#[inline(always)]
 pub(crate) fn decode([pc1, pc2, pc3]: [u8; 3]) -> (u16, u16) {
     if pc1 == 0xcb {
         return (0x100 + u16::from(pc2), 0);
@@ -30,22 +23,18 @@ pub(crate) fn decode([pc1, pc2, pc3]: [u8; 3]) -> (u16, u16) {
     (u16::from(pc1), value)
 }
 
-/// One entry per ROM byte, so a lookup is a single load. The table is
-/// allocated zeroed, and the system backs a zeroed allocation with memory
-/// only for the pages written, which are the pages of ROM that code ran from.
+/// One entry per ROM byte. The table is allocated zeroed, so only the pages
+/// written, those code ran from, take memory.
 #[derive(Debug, Default)]
 pub(crate) struct DecodedRom {
-    /// The ROM generation the entries were decoded from. Zero, which no ROM
-    /// has, until the first `sync`.
+    /// The ROM generation of the entries. Zero, which no ROM has, until `sync`.
     generation: u64,
-    /// `DECODED | opcode << 16 | value` for each ROM byte an instruction
-    /// ran from, zero for the others.
+    /// `DECODED | opcode << 16 | value`, or zero where nothing is decoded.
     entries: Vec<u32>,
 }
 
 impl Clone for DecodedRom {
-    /// A copy starts empty and decodes again on first use, so copying a
-    /// machine does not copy, and back with memory, the whole table.
+    /// A copy starts empty, so copying a machine does not touch the whole table.
     fn clone(&self) -> Self {
         Self::default()
     }
@@ -57,30 +46,24 @@ impl DecodedRom {
     pub fn sync(&mut self, rom: &Rom) {
         if self.generation != rom.generation() {
             self.generation = rom.generation();
-            // A new zeroed table, since clearing the old one would write,
-            // and so back with memory, every page of it.
+            // Clearing the old table would back every page of it with memory.
             self.entries = vec![0; rom.len()];
         }
     }
 
-    /// Write `value` to the ROM byte at `offset` and drop the entries that
-    /// read that byte: the ones starting at it and at the two bytes before
-    /// it, since every entry is decoded from three bytes. A breakpoint or a
-    /// patch then costs three stores instead of a new table and decoding
-    /// every instruction again. Panics when `offset` is not in `rom`.
+    /// Write a ROM byte and drop only the entries that read it, those starting up
+    /// to two bytes before it. Panics when `offset` is not in `rom`.
     pub fn write(&mut self, rom: &mut Rom, offset: usize, value: u8) {
         let before = rom.generation();
         rom[offset] = value;
         if self.generation != before {
-            // Decoded from other bytes already, so the next sync starts the
-            // table over anyway.
+            // Already stale, so the next `sync` starts the table over.
             return;
         }
         self.generation = rom.generation();
         for start in offset.saturating_sub(2)..=offset {
             if let Some(entry) = self.entries.get_mut(start) {
-                // Only nonzero entries are stored to, so a page no code ran
-                // from stays without memory.
+                // A store would back a page no code ran from with memory.
                 if *entry != 0 {
                     *entry = 0;
                 }
@@ -88,9 +71,8 @@ impl DecodedRom {
         }
     }
 
-    /// The opcode and operand of the instruction whose three bytes start at
-    /// `offset` in `rom`, decoding them on first use. None when those bytes
-    /// do not all lie in `rom`. `rom` is the ROM last passed to `sync`.
+    /// The opcode and operand at `offset`, decoded on first use. None when its three
+    /// bytes do not all lie in `rom`, which must be the ROM last passed to `sync`.
     #[inline(always)]
     pub fn get(&mut self, rom: &[u8], offset: usize) -> Option<(u16, u16)> {
         let entry = *self.entries.get(offset)?;
@@ -100,7 +82,6 @@ impl DecodedRom {
         self.fill(rom, offset)
     }
 
-    /// Decode and keep the instruction at `offset`.
     #[cold]
     #[inline(never)]
     fn fill(&mut self, rom: &[u8], offset: usize) -> Option<(u16, u16)> {
@@ -110,8 +91,7 @@ impl DecodedRom {
         Some((opcode, value))
     }
 
-    /// Bytes allocated for the table. Only the pages of it that hold decoded
-    /// entries take memory.
+    /// Bytes allocated for the table, more than the memory it takes.
     pub fn heap_bytes(&self) -> usize {
         self.entries.capacity() * std::mem::size_of::<u32>()
     }
@@ -171,12 +151,9 @@ mod tests {
 
     #[test]
     fn a_byte_write_drops_exactly_the_entries_that_read_it() {
-        // One instruction start inside bank 0, and one whose three bytes run
-        // from the end of bank 0 into bank 1. Both hold a three-byte opcode,
-        // so a write to any of their bytes changes their decoding.
+        // The second instruction runs from the end of bank 0 into bank 1. Both are
+        // three bytes, so a write to any of their bytes changes their decoding.
         for start in [0x150, 16382] {
-            // The byte before the start, the start, the two operand bytes
-            // after it, and the byte after the instruction.
             for written in start - 1..=start + 3 {
                 let mut bytes: Vec<u8> = (0..32768u32).map(|i| (i * 13 + i / 251) as u8).collect();
                 bytes[start] = 0xc3;

@@ -1,5 +1,6 @@
 // Rust translation of PyBoy core/cpu.py, version 2.7.0.
 // SPDX-License-Identifier: LGPL-3.0-only
+use crate::decoded::decode;
 use crate::opcodes;
 
 /// CPU and bus are separately borrowed so memory mapped I/O can update CPU state.
@@ -19,9 +20,8 @@ pub trait Bus {
     fn switch_speed(&mut self, _cpu: &mut Cpu) {}
     fn breakpoint_singlestep(&mut self, _enabled: bool) {}
     fn breakpoint_singlestep_latch(&mut self, _enabled: bool) {}
-    /// Execute instructions until the cycle count reaches `target` or one
-    /// bails, as the loop in PyBoy CPU.tick does. A bus may replace this
-    /// with a faster loop that executes the same instructions.
+    /// Execute instructions until the cycle count reaches `target` or one bails.
+    /// A bus may replace this with a faster loop that executes the same ones.
     fn run(&mut self, cpu: &mut Cpu, target: i64) -> Result<(), NoProgress>
     where
         Self: Sized,
@@ -46,8 +46,8 @@ pub fn run_fetched<B: Bus>(bus: &mut B, cpu: &mut Cpu, target: i64) -> Result<()
     Ok(())
 }
 
-/// Wide signed intermediate values preserve the upstream flag calculations.
-/// Register widths are masked at the same points as the Python implementation.
+/// Registers are wide and signed to keep PyBoy's flag calculations, and are
+/// masked at the same points as in PyBoy.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct Cpu {
     pub a: i64,
@@ -67,16 +67,14 @@ pub struct Cpu {
     pub stopped: bool,
     pub bail: bool,
     pub cycles: i64,
-    /// Set by an EI that left IME clear, which the instruction after it then
-    /// sets. DI clears it.
+    /// An EI left IME clear, to be set after the next instruction. DI clears it.
     pub ime_pending: bool,
-    /// Set by a HALT that found an interrupt pending with IME clear. The
-    /// next instruction reads its first byte twice.
+    /// A HALT found an interrupt pending with IME clear, so the next
+    /// instruction reads its first byte twice.
     pub halt_bug: bool,
-    /// The cycle count the slice `tick` runs ends at.
+    /// The cycle count at which the current slice of `tick` ends.
     pub slice_end: i64,
-    /// When set, every interrupt taken as (cycles, program counter, flag, A),
-    /// for tests to check that interrupts land on the same instruction.
+    /// When set, logs each interrupt as (cycles, program counter, flag, A) for tests.
     #[cfg(feature = "instruction-cache-switch")]
     pub interrupt_log: Option<Vec<(i64, i64, i64, i64)>>,
 }
@@ -92,10 +90,10 @@ impl Cpu {
         self.interrupts_flag_register |= i64::from(flag);
     }
 
-    /// Take the highest priority interrupt in `pending`. As on hardware, the
-    /// vector is chosen after the high byte of the return address is pushed,
-    /// so a push onto IE (0xffff) can move the dispatch to another interrupt,
-    /// or cancel it and jump to 0x0000 with IF unchanged.
+    /// Dispatch an interrupt. As on hardware, the vector is chosen after the high
+    /// byte of the return address is pushed, so a push onto IE (0xffff) can pick
+    /// another interrupt, or cancel it and jump to 0x0000 with IF unchanged.
+    /// `pending` is only logged.
     #[cfg_attr(not(feature = "instruction-cache-switch"), allow(unused_variables))]
     pub fn handle_interrupt<B: Bus>(&mut self, bus: &mut B, pending: i64) {
         #[cfg(feature = "instruction-cache-switch")]
@@ -126,8 +124,7 @@ impl Cpu {
         if pending != 0 {
             if self.halted {
                 self.pc = (self.pc + 1) & 0xffff;
-                // A halted CPU wakes on a machine cycle, so after the
-                // flag at the first multiple of 4 cycles.
+                // A halted CPU wakes on a machine cycle, a multiple of 4 cycles.
                 self.cycles = (self.cycles + 3) & !3;
             }
             if self.interrupt_master_enable {
@@ -146,33 +143,21 @@ impl Cpu {
         }
     }
 
-    /// Execute one instruction with exactly the upstream opcode semantics.
+    /// Execute one instruction, without the EI delay or the halt bug.
     #[inline(always)]
     pub fn fetch_and_execute<B: Bus>(&mut self, bus: &mut B) {
-        let [pc1, pc2, pc3] = bus.fetch(self);
-        let (opcode, value) = if pc1 == 0xcb {
-            (0x100 + u16::from(pc2), 0)
-        } else {
-            let value = match opcodes::OPCODE_LENGTHS[usize::from(pc1)] {
-                2 => i64::from(pc2),
-                3 => (i64::from(pc3) << 8) + i64::from(pc2),
-                _ => 0,
-            };
-            (u16::from(pc1), value)
-        };
-        opcodes::execute(self, bus, opcode, value);
+        let (opcode, value) = decode(bus.fetch(self));
+        opcodes::execute(self, bus, opcode, i64::from(value));
     }
 
-    /// Whether an interrupt is both requested and enabled.
     #[inline(always)]
     fn interrupt_pending(&self) -> bool {
         self.interrupts_flag_register & self.interrupts_enabled_register & 0x1f != 0
     }
 
-    /// EI. IME is set after the instruction that follows. Interrupts are
-    /// taken only between slices, so IME is set at once unless an interrupt
-    /// is pending or EI ends the slice. Then the slice ends here, and the
-    /// next one runs that instruction alone before IME is set.
+    /// EI takes effect after the next instruction. Interrupts are taken only between
+    /// slices, so IME is set at once unless one is pending or EI ends the slice.
+    /// Then the slice ends here and `step` runs the next instruction alone.
     #[inline(always)]
     pub fn ei(&mut self) {
         let pending = self.interrupt_pending();
@@ -197,8 +182,8 @@ impl Cpu {
         self.cycles += 4;
     }
 
-    /// HALT. With IME clear and an interrupt already pending it does not
-    /// halt, and the next instruction reads its first byte twice.
+    /// HALT. With IME clear and an interrupt pending it triggers the halt bug
+    /// instead of halting.
     #[inline(always)]
     pub fn halt(&mut self) {
         if !self.interrupt_master_enable && self.interrupt_pending() {
@@ -211,8 +196,8 @@ impl Cpu {
         self.cycles += 4;
     }
 
-    /// Execute one instruction, reading its first byte twice after the halt
-    /// bug, then set IME if an EI before it asked for that.
+    /// Execute one instruction, applying a pending halt bug before it and a
+    /// pending EI after it.
     #[cold]
     #[inline(never)]
     pub fn step<B: Bus>(&mut self, bus: &mut B) -> Result<(), NoProgress> {
@@ -221,9 +206,8 @@ impl Cpu {
         if self.halt_bug {
             self.halt_bug = false;
             let [first, second, _] = bus.fetch(self);
-            let (opcode, value) = crate::decoded::decode([first, first, second]);
-            // The bodies add the full length to the program counter, which
-            // the halt bug leaves one byte short.
+            let (opcode, value) = decode([first, first, second]);
+            // Opcodes add their full length, but the halt bug reads one byte less.
             let pc = self.pc;
             self.pc = (pc - 1) & 0xffff;
             opcodes::execute(self, bus, opcode, i64::from(value));
@@ -245,9 +229,9 @@ impl Cpu {
         Ok(())
     }
 
-    /// Run the interrupt and HALT scheduling of PyBoy CPU.tick, with the EI
-    /// delay and the halt bug. The instruction after either runs alone.
-    /// Unsupported opcodes report no progress instead of hanging the caller.
+    /// Run one slice of `cycles_target` cycles, as PyBoy CPU.tick does. The
+    /// instruction after an EI delay or the halt bug runs alone. Unsupported
+    /// opcodes return `NoProgress` instead of hanging.
     pub fn tick<B: Bus>(&mut self, bus: &mut B, cycles_target: i64) -> Result<(), NoProgress> {
         let target = self.cycles + cycles_target;
         self.slice_end = target;
@@ -300,8 +284,7 @@ impl Default for FlatBus {
 }
 
 impl Bus for FlatBus {
-    // Keep this boundary for the optimized LD L,(HL) regression test.
-    // Inlining this read miscompiled that instruction with the tested toolchain.
+    // Inlining this read miscompiled LD L,(HL) in optimized builds.
     #[inline(never)]
     fn read(&mut self, address: u16, _cpu: &mut Cpu) -> u8 {
         self.memory[usize::from(address)]

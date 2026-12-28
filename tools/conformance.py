@@ -4,11 +4,9 @@ Runs the Blargg, Mooneye, dmg-acid2, cgb-acid2, SameSuite and rtc3test test
 ROMs against the installed pyboy-rs core. It writes one line per test and
 model, a pass count per suite and the pictures it compared.
 
-No ROM is stored in this repository. Each file is fetched from its project's
-own release, or from the c-sp game-boy-test-roms v7.0 release for the suites
-that publish no build of their own (Blargg and SameSuite). Every download is
-checked against the sha256 pinned below before use. docs/conformance.md lists
-the licences and the judging rules.
+Downloads are checked against the sha256 pinned below. Blargg and SameSuite
+publish no build of their own, so theirs come from c-sp's game-boy-test-roms.
+docs/conformance.md lists the licences and the judging rules.
 
 Usage:
     python -I tools/conformance.py --cache DIR --out DIR [--jobs N]
@@ -72,8 +70,7 @@ BLARGG_SIGNATURE = b"\xde\xb0\x61"
 DMG_SHADES = [0xFFFFFF, 0xAAAAAA, 0x555555, 0x000000]
 # Mooneye's own runner stops a test after 120 emulated seconds.
 LIMIT_SECONDS = 120
-# A result signal is followed for this many frames so that the other signal
-# (registers or serial) can arrive too.
+# Frames to wait after one result signal (registers or serial) for the other.
 SETTLE_FRAMES = 10
 BOOT_LIMIT_SECONDS = 10
 ACID_SECONDS = 5
@@ -87,11 +84,9 @@ RTC_SUBTESTS = (
     ("sub-second-writes", ("down", "down", "a"), 26),
 )
 
-# Blargg groups in the c-sp archive. "singles" is the folder of one-test ROMs
-# (None runs the combined ROM itself), "report" the models c-sp lists the
-# test as passing on, judged by the ROM's own report, "na" why the other
-# model is left out, and "shots" the c-sp screenshot check of the combined
-# ROM: model -> (emulated seconds, reference picture).
+# Blargg groups in the c-sp archive. "singles" is the folder of one-test ROMs (None runs the combined
+# ROM), "report" the models c-sp lists as passing, "na" why the other model is left out, and "shots"
+# the combined ROM's screenshot check: model -> (emulated seconds, reference picture).
 BLARGG = {
     "cgb_sound": {
         "rom": "cgb_sound/cgb_sound.gb",
@@ -202,9 +197,8 @@ def fetch(name, cache):
     return data
 
 
-# Task building. A task is a dict with suite, test, model and kind. Kinds:
-# fib (Mooneye and SameSuite), blargg (own report), screen (picture after a
-# fixed time), rtc (rtc3test), na (model the test does not cover) and skip.
+# A task is a dict with suite, test, model and kind. Kinds: fib (Mooneye and SameSuite), blargg (own
+# report), screen (picture after a fixed time), rtc (rtc3test), na (model not covered) and skip.
 
 
 def mooneye_models(stem):
@@ -329,9 +323,6 @@ def build_tasks(cache, only):
     return tasks
 
 
-# Running.
-
-
 def new_machine(rom, model):
     machine = Machine(rom, None, model == "cgb", True, 48000)
     if model == "dmg":
@@ -346,11 +337,10 @@ def run(machine, count, draw_last=False):
 
 
 def boot(machine):
-    """Run whole frames until the boot ROM has handed over to the cartridge
-    and return how many ran. PyBoy's replacement boot ROMs are not timed like
-    the real ones, so every time limit counts from the cartridge start, as
-    c-sp's emulated seconds do. The hand-over is seen when an address below
-    0x100 that differs between the two reads the cartridge's byte."""
+    """Run frames until the boot ROM hands over to the cartridge and return how many ran.
+
+    PyBoy's boot ROMs are not timed like the real ones, so time limits count from here, as c-sp's do.
+    The hand-over shows when an address below 0x100 that differs reads the cartridge's byte."""
     probe = next(a for a in range(256) if machine.read_bank(-1, a) != machine.read_bank(0, a))
     want = machine.read_bank(0, probe)
     for count in range(1, frames(BOOT_LIMIT_SECONDS) + 1):
@@ -445,11 +435,9 @@ def screen_image(machine):
 
 
 def compare_method(rom, model):
-    """dmg: exact, with the c-sp shades set. cgb: the top 5 bits of each
-    channel, since the core converts a CGB colour as x << 3 and c-sp as
-    (x << 3) | (x >> 2). A DMG cartridge on CGB runs in compatibility mode,
-    where the boot ROM picks the colours: those pictures must match up to a
-    one-to-one mapping of colours."""
+    """dmg: exact. cgb: the top 5 bits, since the core expands a channel as x << 3 and c-sp as (x << 3) | (x >> 2).
+
+    A DMG cartridge on CGB gets its colours from the boot ROM, so it is compared up to a one-to-one mapping."""
     if model == "dmg":
         return "exact"
     return "cgb5" if rom[0x143] & 0x80 else "mapped"
@@ -480,13 +468,10 @@ def run_screen(task):
 
 
 def run_rtc(task):
-    """rtc3test: the clock follows emulated frames from a fixed start, the
-    menu buttons pick the subtest, then the picture is checked after the
-    subtest's run time."""
+    """rtc3test: pick the subtest from the menu and check the picture after its run time."""
     machine = new_machine(task["rom"], task["model"])
     machine.lock_clock(RTC_CLOCK, True)
-    # A new clock takes its base from the host clock, so without this the
-    # start reading would depend on when the tool runs.
+    # A new clock takes its base from the host clock.
     machine.rtc_set_timezero(RTC_CLOCK)
     task["boot"] = boot(machine)
     count = RTC_MENU_FRAMES

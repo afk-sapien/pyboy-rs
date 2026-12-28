@@ -15,8 +15,7 @@ OPERATORS = {
     ast.Eq: "==", ast.NotEq: "!=", ast.Lt: "<", ast.Gt: ">",
 }
 BOOL_FIELDS = {"cpu.halted", "cpu.bail", "cpu.interrupt_master_enable", "bus.cgb()"}
-# Opcodes that differ from PyBoy 2.7.0 call a Cpu method instead of the
-# translated upstream body: HALT for the halt bug, DI and EI for the EI delay.
+# Opcodes that differ from PyBoy 2.7.0: HALT for the halt bug, DI and EI for the EI delay.
 OVERRIDES = {0x076: "cpu.halt();", 0x0F3: "cpu.di();", 0x0FB: "cpu.ei();"}
 
 

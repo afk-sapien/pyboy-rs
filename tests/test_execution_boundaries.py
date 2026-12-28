@@ -2,7 +2,7 @@ from copy import deepcopy
 
 import pytest
 
-from test_execution import machine
+from test_execution import machine, play_steps
 
 
 @pytest.mark.parametrize('split', [0, 1, 3, 4, 5, 8, 9])
@@ -18,15 +18,7 @@ def test_sequence_transfer_at_each_step_boundary_matches_manual_inputs(split, me
         restored.restore_execution(checkpoint)
         source.run_sequence(20, render=media, sound=media)
         restored.run_sequence(20, render=media, sound=media)
-        for buttons, frames in steps:
-            for button in ('a', 'b', 'start', 'select', 'up', 'down', 'left', 'right'):
-                manual.button_release(button)
-            for button in buttons:
-                manual.button_press(button)
-            for _ in range(frames):
-                manual.tick(1, render=media, sound=media)
-        for button in ('a', 'b', 'start', 'select', 'up', 'down', 'left', 'right'):
-            manual.button_release(button)
+        play_steps(manual, steps + [((), 0)], media, media)
         for emulator in (source, restored, manual):
             emulator.tick(1, render=media, sound=media)
         assert source.execution_checkpoint() == restored.execution_checkpoint() == manual.execution_checkpoint()

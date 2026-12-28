@@ -25,25 +25,21 @@ pub fn now() -> f64 {
 /// The CGB VRAM transfer, as SameBoy runs it.
 #[derive(Debug, Default, Clone)]
 pub struct Hdma {
-    /// The source and destination counters. HDMA1 to HDMA4 write them and
-    /// each copied byte advances both, so a new transfer that leaves them
-    /// alone continues where the last one stopped.
+    /// Source and destination counters, set by HDMA1 to HDMA4 and advanced by
+    /// each copied byte. The next transfer continues from them.
     pub src: u16,
     pub dst: u16,
-    /// What HDMA5 reads: bit 7 clear while a transfer is under way, and the
-    /// blocks left less one below it.
+    /// What HDMA5 reads: bit 7 clear during a transfer, blocks left less one below it.
     pub status: u8,
-    /// An HBlank transfer has blocks left. It copies one as the LCD enters
-    /// mode 0 or turns off, and none while the CPU is halted.
+    /// An HBlank transfer has blocks left.
     pub active: bool,
     /// CPU cycles the copies made so far still hold the CPU for.
     pub stall: i64,
-    /// The LCD mode at the last slice end. While the CPU is halted it stays
-    /// the mode of the HALT until an interrupt is due to wake the CPU.
+    /// The LCD mode at the last slice end of an active transfer. While the CPU
+    /// is halted it stays the mode of the HALT until an interrupt is due.
     pub mode: u8,
-    /// A transfer or its stall may be pending. Set by whatever starts one,
-    /// and cleared by the first slice that finds neither. While it is clear,
-    /// a slice makes no other transfer check.
+    /// A transfer or its stall may be pending. Whatever starts one must set it.
+    /// The first slice that finds neither clears it.
     pub busy: bool,
 }
 
@@ -60,15 +56,14 @@ enum Target {
 
 /// How `read` handles a run of addresses within one page.
 enum Run<'a> {
-    /// It returns these bytes straight from a buffer.
     Copy(&'a [u8]),
-    /// It sends this many addresses to `read_slow`.
+    /// This many addresses go to `read_slow`.
     Slow(usize),
     /// This many addresses need `read` itself.
     Bus(usize),
 }
 
-/// A page mapped to the buffer offset of its first byte.
+/// `base` is the buffer offset of the page's first byte.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Page {
     target: Target,
@@ -89,13 +84,11 @@ struct Window {
     span: u16,
 }
 
-/// Lookup tables for the bus fast path, one entry per 4 KiB page.
+/// Lookup tables for the bus fast path, one entry per 4 KiB page. Not saved in
+/// the state: `remap` rebuilds them from the bank registers.
 ///
-/// The windows cover work RAM, its echo below 0xf000 and high RAM, all held
-/// in `Motherboard::ram`. The page tables cover the banked buffers. Every
-/// entry is an offset derived from the bank registers, so the map never
-/// enters the save state. A page left on the slow path is always correct,
-/// so the map only has to be rebuilt when a register it uses changes.
+/// The windows cover work RAM, its echo below 0xf000 and high RAM. The page
+/// tables cover the banked buffers. A page on the slow path is always correct.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct MemoryMap {
     window: [Window; 16],
@@ -145,32 +138,23 @@ pub struct Motherboard {
     pub singlestep: bool,
     pub singlestep_latch: bool,
     pub serialbuffer: Vec<u8>,
-    /// Run code from ROM through instructions decoded once per ROM byte,
-    /// and with the picture off end slices only at the LCD mode changes
-    /// that set a flag or end the frame. Off, every instruction is fetched
-    /// and decoded through the bus and every mode change ends a slice. Both
-    /// execute the same instructions with the same results. The switch is
-    /// test machinery, so builds without the feature always use the cache.
+    /// Test switch for the decoded ROM and the skipping of LCD mode changes and
+    /// countdown turns. The results are the same on or off.
     #[cfg(feature = "instruction-cache-switch")]
     pub instruction_cache: bool,
     map: MemoryMap,
     decoded: DecodedRom,
-    /// The cycle a lazy slice end must tick the LCD at or after. It is the
-    /// LCD's next mode change, or with the picture off the next one that
-    /// sets an interrupt flag or ends the frame, or comes before a sound
-    /// frame sequencer step.
+    /// The cycle a lazy slice end must tick the LCD at or after (see
+    /// `next_lcd_deadline`).
     lcd_deadline: i64,
-    /// `Lcd::next_flag_change` up to `lcd_flag_limit` as worked out since
-    /// the last write to LCDC, STAT or LYC, or i64::MIN when it must be
-    /// worked out again.
+    /// Cached `Lcd::next_flag_change(lcd_flag_limit)`, or i64::MIN when it must
+    /// be worked out again. `reset_lcd_deadline` clears it.
     lcd_flag_change: i64,
     lcd_flag_limit: i64,
-    /// How many LCD mode changes ran without a slice end of their own, for
-    /// tests to check that the skipping ran.
+    /// LCD mode changes that ran without a slice end of their own, for tests.
     #[cfg(feature = "instruction-cache-switch")]
     pub skipped_lcd_steps: u64,
-    /// How many turns of a countdown in high RAM ran without executing each
-    /// one, for tests to check when that happens.
+    /// Countdown turns `skip_countdown` took at once, for tests.
     #[cfg(feature = "instruction-cache-switch")]
     pub skipped_countdown_turns: u64,
 }
@@ -230,8 +214,8 @@ impl Machine {
         self.mb.cartridge.rtc.as_mut().ok_or(NO_RTC)
     }
 
-    /// The clock reading the cartridge would see now: the locked clock, or
-    /// the host clock when unlocked.
+    /// The clock the cartridge sees, in seconds: the locked clock, or the host
+    /// clock when unlocked. Fails without a real-time clock.
     pub fn clock_now(&self) -> Result<f64, &'static str> {
         Ok(self.rtc()?.clock(now()))
     }
@@ -308,34 +292,24 @@ impl Machine {
         self.mb.sound.clear_buffer();
     }
 
-    /// Returns false when opcode 0xDB yields to a debugger or Python hook.
+    /// Returns false when opcode 0xDB or `singlestep` ends the call after a
+    /// slice. Fails when an instruction makes no progress.
     ///
-    /// Each slice of CPU time ends where PyBoy ends it, at the nearest device
-    /// deadline or after an instruction that bails, since interrupts are
-    /// taken only at the start of a slice. PyBoy then ticks every device. In
-    /// single speed a device ticked once over several slices ends in the same
-    /// state as one ticked at each slice end, as long as none of its events
-    /// falls in between. So a slice end here ticks only the devices with an
-    /// event due. The others catch up when the CPU reaches their registers
-    /// and at the end of the frame, before anything outside can see them.
-    /// With the picture off, an LCD mode change that sets no flag and does
-    /// not end the frame is no event here either, away from a sound frame
-    /// sequencer step. The LCD takes it when it next ticks, at its own cycle.
-    // Kept out of line. Once this loop is small enough, a PGO build inlines
-    // it into a caller with one call site, and there it ran 1% to 4% slower
-    // on every speed cell (#42).
+    /// Slices end where PyBoy ends them, since interrupts are taken only at the
+    /// start of one. PyBoy then ticks every device. In single speed this ticks
+    /// only those with an event due, which leaves the same state. The others
+    /// catch up on a register access and before this returns. For the LCD
+    /// events that count, see `next_lcd_deadline`.
+    // Out of line, since a PGO build ran slower with this loop inlined.
     #[inline(never)]
     pub fn run_frame(&mut self) -> Result<bool, NoProgress> {
-        // Whether every device was ticked at the last slice end, so that its
-        // deadline fields hold what PyBoy sizes the next slice from.
+        // Every device was ticked at the last slice end, so `slice_target` is valid.
         let mut current = true;
-        // Whether no slice of this call has ended yet.
         let mut first = true;
         while !self.mb.lcd.frame_done {
             #[cfg(feature = "profile")]
             self.profile.begin();
             let start = self.cpu.cycles;
-            // The only transfer check of a slice without one.
             let result = if self.mb.hdma.busy {
                 self.transfer_slice(start, current, first)
             } else {
@@ -404,8 +378,7 @@ impl Machine {
         }
     }
 
-    /// Take the transfer step of the last slice end, as the LCD enters
-    /// mode 0 or turns off.
+    /// Take the transfer step of the last slice end.
     #[inline]
     fn follow_transfer(&mut self) {
         if self.mb.hdma.active {
@@ -413,10 +386,8 @@ impl Machine {
         }
     }
 
-    /// One slice while a transfer or its stall may be pending. It takes the
-    /// transfer step of the slice end before it first, unless this call ran
-    /// no slice before it. Nothing between two slices can change that step,
-    /// and the copy it may make moves no clock.
+    /// One slice while a transfer or its stall may be pending. It first takes the
+    /// transfer step of the slice end before it. `run_frame` takes that of its last slice.
     #[cold]
     #[inline(never)]
     fn transfer_slice(&mut self, start: i64, current: bool, first: bool) -> Result<(), NoProgress> {
@@ -437,12 +408,8 @@ impl Machine {
     pub fn read(&mut self, address: u16) -> u8 {
         self.mb.read(address, &mut self.cpu)
     }
-    /// Fill `out` with what `read` gives at `start`, `start + step` and on.
-    ///
-    /// Runs of addresses the bus maps straight to a buffer are copied from it.
-    /// Every other address takes the path `read` takes, in address order, so
-    /// the bytes and any device catch-up are exactly those of a loop of `read`
-    /// calls.
+    /// Fill `out` with what `read` gives at `start`, `start + step` and on, with
+    /// the same device catch-up as a loop of `read` calls.
     ///
     /// Panics when `step` is zero or the last address is above 0xffff.
     pub fn read_into(&mut self, start: u16, step: usize, out: &mut [u8]) {
@@ -456,6 +423,21 @@ impl Machine {
             self.cpu.set_interruptflag(16);
         }
     }
+
+    /// Run one instruction past a breakpoint and tick every device to its end.
+    pub fn step_instruction(&mut self) -> Result<(), NoProgress> {
+        self.mb.singlestep = false;
+        self.cpu.bail = false;
+        self.cpu.tick(&mut self.mb, 4)?;
+        self.mb.catch_up(self.cpu.cycles, &mut self.cpu);
+        Ok(())
+    }
+
+    pub fn clear_breakpoint(&mut self) {
+        self.mb.singlestep = false;
+        self.mb.singlestep_latch = false;
+        self.cpu.bail = false;
+    }
 }
 
 impl Motherboard {
@@ -464,42 +446,41 @@ impl Motherboard {
         self.decoded.heap_bytes()
     }
 
-    /// Write one byte of ROM bank `bank` at bank-relative `address`, as a
-    /// breakpoint or a patch does. Only the decoded instructions that read
-    /// the byte are dropped, where `Cartridge::override_rom` and writes
-    /// through `cartridge.rom` start the whole table over.
+    /// Write one ROM byte at bank-relative `address`. Fails out of bounds. Drops only the
+    /// decoded instructions that read it, where other ROM writes start the table over.
     pub fn override_rom(
         &mut self,
         bank: usize,
         address: u16,
         value: u8,
     ) -> Result<(), &'static str> {
-        if bank >= self.cartridge.rom_count() || address >= 0x4000 {
-            return Err("ROM bank or bank-relative address out of bounds");
-        }
-        let offset = bank * 16384 + usize::from(address);
+        let offset = self.cartridge.override_offset(bank, address)?;
         self.decoded.write(&mut self.cartridge.rom, offset, value);
         Ok(())
     }
 
-    /// The decoded instruction at `pc` when `fetch` reads its three bytes
-    /// straight from ROM, under the same conditions and from the same
-    /// offset. None when `fetch` would read them through the bus.
+    /// The ROM offset of the three bytes at `pc`, or None when they are not all in
+    /// one mapped ROM bank. Does not look at the boot ROM.
+    #[inline(always)]
+    fn code_offset(&self, pc: i64) -> Option<usize> {
+        if pc + 2 < 0x4000 {
+            Some(self.cartridge.rombank_selected_low * 16384 + pc as usize)
+        } else if pc >= 0x4000 && pc + 2 < 0x8000 {
+            Some(self.cartridge.rombank_selected * 16384 + (pc as usize - 0x4000))
+        } else {
+            None
+        }
+    }
+
+    /// The decoded instruction at `pc`, or None when `fetch` would read it through the bus.
     #[inline(always)]
     fn decoded_at(&mut self, pc: i64) -> Option<(u16, u16)> {
-        let offset = if pc + 2 < 0x4000 {
-            self.cartridge.rombank_selected_low * 16384 + pc as usize
-        } else if pc >= 0x4000 && pc + 2 < 0x8000 {
-            self.cartridge.rombank_selected * 16384 + (pc as usize - 0x4000)
-        } else {
-            return None;
-        };
+        let offset = self.code_offset(pc)?;
         self.decoded.get(&self.cartridge.rom, offset)
     }
 
-    /// Fetch, decode and execute one instruction the decoded ROM does not
-    /// hold, or some turns of a countdown in high RAM, out of line so the
-    /// decoded loop stays small.
+    /// Execute one instruction the decoded ROM does not hold, or some countdown
+    /// turns. Out of line so the decoded loop stays small.
     #[inline(never)]
     fn execute_fetched(&mut self, cpu: &mut Cpu, target: i64) {
         if !self.skip_countdown(cpu, target) {
@@ -507,18 +488,12 @@ impl Motherboard {
         }
     }
 
-    /// Take the turns of `dec a` and `jr nz` back to it that end by `target`
-    /// and jump, all at once. Code in high RAM waits this way for an OAM
-    /// transfer, since the CPU can reach nothing else during one.
+    /// Take at once the turns of `dec a` and `jr nz` back to it that jump and end
+    /// by `target`. Code in high RAM waits this way for an OAM transfer.
     ///
-    /// A turn takes 16 cycles and changes only A, F and the cycle count.
-    /// Interrupts and devices act only between slices, and every skipped
-    /// instruction starts and ends inside this one. The last turn, which does
-    /// not jump, and a turn the slice cuts are left to run one instruction at
-    /// a time. The bytes are read on each call, so code written over the loop
-    /// and a breakpoint on any of its bytes run as they would without this.
-    /// `Bus::run` entered with `bail` set stops after one instruction, so
-    /// nothing is skipped then.
+    /// A turn takes 16 cycles and changes only A, F and the cycle count. The last
+    /// turn, which does not jump, and a turn the slice cuts run normally. With
+    /// `bail` set `Bus::run` stops after one instruction, so nothing is skipped.
     #[inline(always)]
     fn skip_countdown(&mut self, cpu: &mut Cpu, target: i64) -> bool {
         // High RAM ends at 0xfffe, and the loop is three bytes long.
@@ -535,8 +510,7 @@ impl Motherboard {
             return false;
         }
         cpu.a = (cpu.a - turns) & 0xff;
-        // The flags of the last `dec a`: C as it was, N set, Z clear since A
-        // is not 0, and H set when the low four bits borrowed.
+        // The flags of the last `dec a`: C kept, N set, Z clear, H on a borrow.
         cpu.f = (cpu.f & 0x10) | 0x40 | (i64::from(cpu.a & 0xf == 0xf) << 5);
         cpu.cycles += turns * 16;
         #[cfg(feature = "instruction-cache-switch")]
@@ -555,9 +529,8 @@ impl Motherboard {
         usize::from(address - 0xc000) + offset
     }
 
-    /// An HDMA1 to HDMA4 write, which sets part of a counter as in SameBoy.
-    /// The low four bits of both are always clear here, and a source from
-    /// 0xe000 up moves to 0xf000 up, which reads nothing.
+    /// An HDMA1 to HDMA4 write, as in SameBoy. The low four bits are dropped, and
+    /// a source from 0xe000 up moves to 0xf000 up, which reads 0xff.
     pub(crate) fn hdma_address(&mut self, address: u16, value: u8) {
         let value = u16::from(value);
         let hdma = &mut self.hdma;
@@ -574,10 +547,9 @@ impl Motherboard {
         }
     }
 
-    /// An HDMA5 write, as SameBoy takes it. With bit 7 clear it pauses an
-    /// HBlank transfer, or else starts a general transfer, which copies
-    /// everything at once. With bit 7 set it starts an HBlank transfer,
-    /// which copies its first block at once in mode 0 or with the LCD off.
+    /// An HDMA5 write, as in SameBoy. Bit 7 clear pauses an HBlank transfer or else copies
+    /// everything at once. Bit 7 set starts an HBlank transfer, whose first block
+    /// is copied at once in mode 0 or with the LCD off.
     fn hdma_start(&mut self, value: u8, cpu: &mut Cpu) {
         if value & 128 == 0 && self.hdma.active {
             self.hdma.active = false;
@@ -594,10 +566,8 @@ impl Motherboard {
         }
     }
 
-    /// Copy as SameBoy's GB_hdma_run does, one block of an HBlank transfer
-    /// or all that is left of a general one, and hold the CPU for as long
-    /// as SameBoy's copy takes: 2 cycles a byte in single speed and 4 in
-    /// double speed, and 4 more.
+    /// Copy one block of an HBlank transfer or all of a general one. The copy and
+    /// the cycles it holds the CPU for are those of SameBoy's GB_hdma_run.
     #[inline(never)]
     fn hdma_copy(&mut self, cpu: &mut Cpu, hblank: bool) {
         let per_byte = if self.double_speed { 4 } else { 2 };
@@ -633,11 +603,9 @@ impl Motherboard {
         self.hdma.busy = true;
     }
 
-    /// Copy a block of an HBlank transfer where SameBoy does, as the LCD
-    /// enters mode 0 or turns off. Every LCD mode change ends a slice while
-    /// a transfer is active, so this sees each one. A halted CPU copies
-    /// nothing, but one that halted outside mode 0 and wakes in mode 0
-    /// copies a block before it runs on.
+    /// Copy a block of an HBlank transfer where SameBoy does, as the LCD enters mode 0 or
+    /// turns off. Every mode change must end a slice while a transfer is active. A halted CPU
+    /// copies nothing, but one that halted outside mode 0 and wakes in it copies a block first.
     #[cold]
     #[inline(never)]
     fn hdma_follow(&mut self, cpu: &mut Cpu) {
@@ -653,8 +621,7 @@ impl Motherboard {
         }
     }
 
-    /// Hold the CPU for what is left of its copy cycles, up to `target`, while
-    /// the devices run on.
+    /// Hold the CPU for what is left of its copy cycles, up to `target`.
     #[cold]
     #[inline(never)]
     fn hdma_stall(&mut self, cpu: &mut Cpu, target: i64) {
@@ -669,8 +636,8 @@ impl Motherboard {
         }
     }
 
-    /// Sets a timer flag due by the CPU's IF access, which can fall on the
-    /// reload's own cycle within the slice, before the slice end ticks it.
+    /// Set a timer flag due by an IF access, which can fall on the reload's own
+    /// cycle, before the slice end ticks the timer.
     #[inline]
     fn sync_timer_flag(&mut self, cpu: &mut Cpu) {
         if self.timer.interrupt_due(cpu.cycles) {
@@ -687,13 +654,11 @@ impl Motherboard {
         self.sync_lcd(cpu.cycles, cpu);
     }
 
-    /// Tick the LCD to `cycles`, first taking the mode changes that slice
-    /// ends skipped, so it steps as it would with a tick at each of them.
+    /// Tick the LCD to `cycles`, first taking the mode changes slice ends skipped.
     #[inline(always)]
     fn sync_lcd(&mut self, cycles: i64, cpu: &mut Cpu) {
-        // Slice ends skip mode changes only with the picture off. That
-        // changes only between frames, and run_frame leaves the LCD up to
-        // date whenever it returns.
+        // Slice ends skip mode changes only with the picture off, which changes
+        // only between frames, where the LCD is up to date.
         if self.lcd.disable_renderer {
             self.take_skipped_lcd_steps(cycles, cpu);
         }
@@ -701,12 +666,10 @@ impl Motherboard {
         self.lcd_deadline = self.lcd.next_mode_change();
     }
 
-    /// Take each LCD mode change before `cycles` at its own cycle, but for
-    /// the last, which a tick to `cycles` takes. A tick takes one mode
-    /// change, and they are at least 80 cycles apart, so any taken here was
-    /// skipped by a slice end. Those set no flag and do not end the frame.
-    /// A lagging LCD takes one mode change per tick, as in PyBoy. Kept out
-    /// of line, so the slice loop stays as small with the picture on.
+    /// Take each LCD mode change before `cycles` at its own cycle, but for the last,
+    /// which a tick to `cycles` takes. Mode changes are at least 80 cycles apart.
+    /// A lagging LCD takes one per tick, as in PyBoy.
+    // Out of line, so the slice loop stays small with the picture on.
     #[inline(never)]
     fn take_skipped_lcd_steps(&mut self, cycles: i64, cpu: &mut Cpu) {
         while self.lcd.speed_shift == 0 {
@@ -724,30 +687,24 @@ impl Motherboard {
         }
     }
 
-    /// Forget the LCD deadlines worked out so far, after the LCD or the
-    /// clocks change other than by ticking.
+    /// Call this after the LCD or the clocks change other than by ticking.
     pub(crate) fn reset_lcd_deadline(&mut self) {
         self.lcd_deadline = self.lcd.next_mode_change();
         self.lcd_flag_change = i64::MIN;
     }
 
-    /// The cycle the next slice must end by for the LCD. With the picture
-    /// off, a mode change that sets no flag and does not end the frame
-    /// changes nothing the CPU can see before it reads or writes an LCD
-    /// register, and those take the skipped mode changes first. So such a
-    /// mode change needs no slice end. An HBlank transfer copies a block at
-    /// the slice end where the LCD enters mode 0, and a lagging LCD takes
-    /// one mode change per tick, so with either every mode change ends a
-    /// slice.
+    /// The cycle the next slice must end by for the LCD. With the picture off, a
+    /// mode change that sets no flag and does not end the frame needs no slice
+    /// end, since an LCD register access takes the skipped ones first.
     ///
-    /// The sound sees slice ends too. A tick finds a frame sequencer step at
-    /// the first slice end at or past its cycle and lands it at the next,
-    /// so mode changes from the last one before that cycle on stay slice
-    /// ends until the step lands. And PyBoy counts the sound deadline from
-    /// the slice start, so no mode change is skipped while it could bind.
+    /// Even with the picture off every mode change ends a slice:
+    /// - during an HBlank transfer, which copies at the slice end entering mode 0
+    /// - while the LCD lags, since a tick takes one mode change
+    /// - from the last one before a sound frame sequencer step until it lands,
+    ///   since the step is found at one slice end and lands at the next
+    /// - while the sound deadline, which PyBoy counts from the slice start, could bind
     ///
-    /// A halted CPU sees slice ends as well, since it moves on by exactly
-    /// the slice length (see `halted_lcd_deadline`).
+    /// For a halted CPU see `halted_lcd_deadline`.
     #[inline]
     fn next_lcd_deadline(&mut self, now: i64, halted: bool) -> i64 {
         let next = self.lcd.next_mode_change();
@@ -776,17 +733,14 @@ impl Motherboard {
         deadline
     }
 
-    /// `deadline` for a halted CPU, which moves on by exactly the slice
-    /// length, and by at least 4 cycles. So a slice end at a mode change
-    /// under 4 cycles before a timer or serial event takes the CPU past the
-    /// event, and it wakes up to 3 cycles later than with no slice end
-    /// there. The last mode change before the next such event therefore
-    /// stays a slice end, and from it the CPU moves to the event as in
-    /// PyBoy. Kept out of line, since a timer or serial event comes before
-    /// a flag on few halted slices.
+    /// `deadline` for a halted CPU, which moves on by exactly the slice length and at
+    /// least 4 cycles. A slice end under 4 cycles before a timer or serial event makes it
+    /// wake up to 3 cycles late. PyBoy has that delay, so the last mode change before the
+    /// event stays a slice end.
+    // Out of line, since few halted slices get here with an event before `deadline`.
     #[inline(never)]
     fn halted_lcd_deadline(&self, now: i64, deadline: i64) -> i64 {
-        // As in the slice length, a deadline already passed never binds.
+        // As in `slice_target`, a deadline already passed never binds.
         let event = ((self.timer.due - now) as u64).min((self.serial.next_target() - now) as u64);
         if event >= (deadline - now) as u64 {
             return deadline;
@@ -795,9 +749,8 @@ impl Motherboard {
         if last > now { last } else { deadline }
     }
 
-    /// Whether a slice end may skip the devices with no event due. Double
-    /// speed drops the low cycle bit on every LCD and sound tick, so there
-    /// each tick counts and every device is ticked as in PyBoy.
+    /// Whether a slice end may skip the devices with no event due. Not in double speed, where
+    /// every LCD and sound tick drops the low cycle bit, so the number of ticks matters.
     #[inline]
     fn lazy_ticks(&self) -> bool {
         !self.singlestep
@@ -806,8 +759,8 @@ impl Motherboard {
             && self.sound.speed_shift == 0
     }
 
-    /// PyBoy's slice length, the nearest device deadline as of the last
-    /// tick. Valid when every device was ticked at the last slice end.
+    /// PyBoy's slice length, the nearest device deadline. Valid only when every
+    /// device was ticked at the last slice end.
     #[inline]
     fn slice_target(&self) -> i64 {
         [
@@ -818,20 +771,18 @@ impl Motherboard {
             self.serial.cycles_to_interrupt,
         ]
         .into_iter()
-        // Cython promotes this minimum to uint64 because the sound deadline
-        // is unsigned. Expired signed deadlines must not force four-cycle
-        // steps on long-running saves.
+        // Unsigned as in PyBoy, where Cython promotes this minimum to uint64,
+        // so an expired deadline never binds.
         .map(|deadline| deadline as u64)
         .min()
         .unwrap()
         .max(4) as i64
     }
 
-    /// The slice length `slice_target` would give had every device been
-    /// ticked at `now`, the last slice end. A skipped tick moves no event,
-    /// so each deadline is its event cycle less `now`. The sound deadline
-    /// is a reading of the sound clock instead, so the sound is ticked
-    /// whenever a tick could change the minimum.
+    /// The slice length `slice_target` would give had every device been ticked at
+    /// `now`, the last slice end, less the LCD mode changes that need no slice end.
+    /// The sound deadline is a reading of the sound clock, not a time from `now`,
+    /// so the sound is ticked whenever that could change the minimum.
     #[inline]
     fn lazy_slice_target(&mut self, now: i64, halted: bool) -> i64 {
         self.lcd_deadline = self.next_lcd_deadline(now, halted);
@@ -855,9 +806,7 @@ impl Motherboard {
         others.min(self.sound.cycles_to_interrupt as u64).max(4) as i64
     }
 
-    /// Ticks every device that a slice end skipped up to `cycles`. None of
-    /// them has an event due by then, but the interrupt flags are set as
-    /// in a plain tick all the same.
+    /// Tick every device that a slice end skipped up to `cycles`.
     fn catch_up(&mut self, cycles: i64, cpu: &mut Cpu) {
         if self.sound.last_cycles < cycles {
             self.sound.tick(cycles);
@@ -875,24 +824,11 @@ impl Motherboard {
 }
 
 impl Bus for Motherboard {
-    // Inlined into the fetching loop as before the decoded ROM. The decoded
-    // loop reaches it only through the out-of-line `execute_fetched`.
     #[inline(always)]
     fn fetch(&mut self, cpu: &mut Cpu) -> [u8; 3] {
-        if !self.bootrom_enabled && cpu.pc + 2 < 0x8000 {
-            let (bank, offset) = if cpu.pc + 2 < 0x4000 {
-                (self.cartridge.rombank_selected_low, cpu.pc as usize)
-            } else if cpu.pc >= 0x4000 {
-                (self.cartridge.rombank_selected, cpu.pc as usize - 0x4000)
-            } else {
-                return [
-                    self.read(cpu.pc as u16, cpu),
-                    self.read((cpu.pc + 1) as u16, cpu),
-                    self.read((cpu.pc + 2) as u16, cpu),
-                ];
-            };
-            let start = bank * 16384 + offset;
-            if let Some(bytes) = self.cartridge.rom.get(start..start + 3) {
+        if !self.bootrom_enabled {
+            let start = self.code_offset(cpu.pc);
+            if let Some(bytes) = start.and_then(|at| self.cartridge.rom.get(at..at + 3)) {
                 return [bytes[0], bytes[1], bytes[2]];
             }
         }
@@ -902,17 +838,10 @@ impl Bus for Motherboard {
             self.read((cpu.pc + 2) as u16, cpu),
         ]
     }
-    /// The loop of `run_fetched`, taking each instruction that `fetch` would
-    /// read straight from ROM from the decoded ROM instead, and the turns of
-    /// a countdown in high RAM at once (see `skip_countdown`).
+    /// The loop of `run_fetched` over the decoded ROM and `skip_countdown`.
     ///
-    /// The ROM bytes do not change during a slice: only the `override_rom`
-    /// methods and the Python ROM writes change them, and none runs from an
-    /// instruction. `Motherboard::override_rom` drops the entries that read
-    /// the byte it writes, and `sync` starts the table over after any other
-    /// change. So one `sync` per slice keeps every entry equal to the
-    /// decoding of the bytes `fetch` reads. The boot ROM stays mapped or
-    /// unmapped for a whole slice because the ff50 write that unmaps it bails.
+    /// One `sync` per slice is enough, since no instruction changes ROM bytes. The
+    /// boot ROM is checked once, since the ff50 write that unmaps it bails.
     fn run(&mut self, cpu: &mut Cpu, target: i64) -> Result<(), NoProgress> {
         #[cfg(feature = "instruction-cache-switch")]
         if !self.instruction_cache {
@@ -926,8 +855,6 @@ impl Bus for Motherboard {
             let before = cpu.cycles;
             match self.decoded_at(cpu.pc) {
                 Some((opcode, value)) => {
-                    // Debug builds check every cached instruction against the
-                    // bytes fetch reads, which here come straight from ROM.
                     debug_assert_eq!(
                         decode(Bus::fetch(self, cpu)),
                         (opcode, value),
@@ -970,8 +897,8 @@ impl Bus for Motherboard {
         }
     }
 
-    // Kept out of line. Inlining the fast path into all of the opcode
-    // handlers more than doubles their code and stops `fetch` inlining.
+    // Inlining this into the opcode handlers more than doubles their code and
+    // stops `fetch` inlining.
     #[inline(never)]
     fn read(&mut self, address: u16, cpu: &mut Cpu) -> u8 {
         let window = self.map.window[usize::from(address >> 12)];
@@ -999,10 +926,8 @@ impl Bus for Motherboard {
 }
 
 impl Motherboard {
-    /// Rebuild the bus lookup tables from the bank registers.
-    ///
-    /// Bus writes and state loads keep the tables current. Call this after
-    /// assigning a bank register, the boot ROM flag or SVBK directly.
+    /// Rebuild the bus lookup tables. Call this after assigning a bank register, the
+    /// boot ROM flag or SVBK directly. Bus writes and state loads do it themselves.
     pub fn remap(&mut self) {
         self.map_rom();
         self.map_cart_ram();
@@ -1058,10 +983,8 @@ impl Motherboard {
         }
     }
 
-    /// How `read` handles the run of addresses from `address` to at most
-    /// `end`, within one page. It mirrors the checks in `read` and
-    /// `read_banked`, so each kind of run gives what a `read` of each of its
-    /// addresses gives.
+    /// How `read` handles the run from `address` to at most `end`, within one
+    /// page. The checks must match those in `read` and `read_banked`.
     fn run_at(&self, address: usize, end: usize) -> Run<'_> {
         let index = address >> 12;
         let offset = address & 0xfff;
@@ -1077,18 +1000,13 @@ impl Motherboard {
                 .get(from..from + len)
                 .map_or(Run::Bus(len), Run::Copy);
         }
-        // Outside the window `read` goes to the page table.
         if offset < low {
             len = len.min(low - offset);
         }
         let page = self.map.read[index];
         let from = page.base as usize + offset;
-        let buffer: &[u8] = match page.target {
-            Target::Slow => return Run::Slow(len),
-            Target::Rom => &self.cartridge.rom,
-            Target::Vram0 => &self.lcd.vram[0],
-            Target::Vram1 => &self.lcd.vram[1],
-            Target::CartRam => &self.cartridge.ram,
+        let Some(buffer) = self.buffer(page.target) else {
+            return Run::Slow(len);
         };
         buffer
             .get(from..from + len)
@@ -1189,16 +1107,21 @@ impl Motherboard {
     fn read_banked(&mut self, address: u16, cpu: &mut Cpu) -> u8 {
         let page = self.map.read[usize::from(address >> 12)];
         let offset = page.base as usize + usize::from(address & 0xfff);
-        let byte = match page.target {
-            Target::Slow => None,
-            Target::Rom => self.cartridge.rom.get(offset).copied(),
-            Target::Vram0 => self.lcd.vram[0].get(offset).copied(),
-            Target::Vram1 => self.lcd.vram[1].get(offset).copied(),
-            Target::CartRam => self.cartridge.ram.get(offset).copied(),
-        };
-        match byte {
-            Some(byte) => byte,
+        match self.buffer(page.target).and_then(|bytes| bytes.get(offset)) {
+            Some(byte) => *byte,
             None => self.read_slow(address, cpu),
+        }
+    }
+
+    /// The buffer a page reads from, or None on the slow path.
+    #[inline(always)]
+    fn buffer(&self, target: Target) -> Option<&[u8]> {
+        match target {
+            Target::Slow => None,
+            Target::Rom => Some(&self.cartridge.rom),
+            Target::Vram0 => Some(&self.lcd.vram[0]),
+            Target::Vram1 => Some(&self.lcd.vram[1]),
+            Target::CartRam => Some(&self.cartridge.ram),
         }
     }
 
@@ -1314,9 +1237,8 @@ impl Motherboard {
         }
     }
 
-    /// CGB hardware running a CGB cartridge or a CGB boot ROM. A DMG
-    /// cartridge on CGB hardware runs in DMG mode, where the CGB-only
-    /// registers read 0xFF and ignore writes.
+    /// CGB hardware with a CGB cartridge or a CGB boot ROM. Otherwise it runs in
+    /// DMG mode, where most CGB-only registers read 0xFF and ignore writes.
     fn cgb_mode(&self) -> bool {
         self.lcd.color_renderer
     }
@@ -1344,8 +1266,7 @@ impl Motherboard {
                 cpu.bail = true;
             }
             0xff4d if self.cgb => {
-                // Software can set only the switch request. Bit 7 follows
-                // the speed, and DMG mode has no speed switch.
+                // Only bit 0, the switch request, is writable.
                 if self.cgb_mode() {
                     self.key1 = (self.key1 & 0x80) | (value & 1);
                 }
@@ -1361,10 +1282,8 @@ impl Motherboard {
             0xff55 | 0xff70 if self.cgb && !self.cgb_mode() => {}
             0xff55 if self.cgb => {
                 self.hdma_start(value, cpu);
-                // The CPU waits out the copy from the next slice on, and an
-                // HBlank transfer needs every mode change to end a slice, so
-                // the slice end brings the LCD up to date and sizes the next
-                // slice afresh.
+                // Makes this slice end tick the LCD. An HBlank transfer needs every
+                // mode change to end a slice.
                 self.lcd_deadline = i64::MIN;
                 cpu.bail = true;
             }
@@ -1380,9 +1299,8 @@ impl Motherboard {
         }
     }
 
-    /// The `write_slow` arm for 0xff00 to 0xff4b. Left to itself the compiler
-    /// keeps it a call, which costs up to 0.08% more instructions with sound
-    /// on.
+    /// The `write_slow` arm for 0xff00 to 0xff4b.
+    // Without the attribute it stays a call, which measured slightly more instructions.
     #[inline(always)]
     fn write_io(&mut self, address: u16, value: u8, cpu: &mut Cpu) {
         match address {
@@ -1415,8 +1333,7 @@ impl Motherboard {
                 }
             }
             0xff0f => {
-                // A timer flag due by now is set first, so the
-                // write clears it.
+                // A timer flag due by now is set first, so the write replaces it.
                 self.sync_timer_flag(cpu);
                 cpu.interrupts_flag_register = i64::from(value);
             }
@@ -1426,14 +1343,13 @@ impl Motherboard {
             }
             0xff40..=0xff4b => {
                 self.tick_lcd(cpu);
-                // The predicted flag change reads SCX only through
-                // the length of mode 3, and in VBlank not at all.
+                // `next_flag_change` reads SCX only through the length of
+                // mode 3, and in VBlank not at all.
                 let mode_3_moves = self.lcd.lcdc & 128 != 0
                     && self.lcd.next_stat_mode != 1
                     && (self.lcd.scx ^ value) & 7 != 0;
                 match address {
-                    // A write that raises the STAT line requests
-                    // the interrupt at once.
+                    // A write that raises the STAT line requests the interrupt at once.
                     0xff40 => cpu.set_interruptflag(self.lcd.set_lcdc(value)),
                     0xff41 => cpu.set_interruptflag(self.lcd.set_stat(value)),
                     0xff42 => self.lcd.scy = value,
@@ -1441,7 +1357,6 @@ impl Motherboard {
                     0xff44 => return,
                     0xff45 => cpu.set_interruptflag(self.lcd.set_lyc(value)),
                     0xff46 => {
-                        // Kept in the saved IO page for reads.
                         self.ram[0xff46] = value;
                         for i in 0..160 {
                             let byte = self.read((u16::from(value) << 8) + i, cpu);
@@ -1454,7 +1369,7 @@ impl Motherboard {
                     0xff4a => self.lcd.wy = value,
                     _ => self.lcd.wx = value,
                 }
-                // The predicted flag change reads these.
+                // The registers `next_flag_change` reads.
                 if matches!(address, 0xff40 | 0xff41 | 0xff45)
                     || (address == 0xff43 && mode_3_moves)
                 {
@@ -1479,9 +1394,7 @@ mod tests {
         rom[0x143] = if cgb { 0x80 } else { 0 };
         rom[0x147] = carttype;
         rom[0x149] = 3;
-        rom[0x14d] = rom[0x134..0x14d]
-            .iter()
-            .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
+        rom[0x14d] = crate::cartridge::header_checksum(&rom);
         rom
     }
 
@@ -1542,15 +1455,13 @@ mod tests {
         check_spans(m, &pages, &[1]);
     }
 
-    /// What `read_into` gives for `start..stop` by `step`.
     fn span(m: &mut Machine, start: usize, stop: usize, step: usize) -> Vec<u8> {
         let mut out = vec![0; (stop - start).div_ceil(step)];
         m.read_into(start as u16, step, &mut out);
         out
     }
 
-    /// Every span between two of `edges`, read with each of `steps`, gives
-    /// what a `read` of each of its addresses gives.
+    /// Every span between two of `edges`, by each of `steps`, matches single reads.
     fn check_spans(m: &mut Machine, edges: &[usize], steps: &[usize]) {
         let full: Vec<u8> = (0..=0xffffu16).map(|address| m.read(address)).collect();
         for &start in edges {
@@ -1589,8 +1500,7 @@ mod tests {
             (0xff70, 0x03),
             (0xff4f, 0x01),
         ];
-        // MBC1, MBC2, MBC3 with a clock, MBC5 and ROM only, with the boot ROM
-        // mapped and then with every bank register moved.
+        // MBC1, MBC2, MBC3 with a clock, MBC5 and ROM only.
         for (carttype, cgb) in [
             (0x03, false),
             (0x06, false),
@@ -1822,10 +1732,8 @@ mod tests {
         assert!(loaded.load_state(&state[..state.len() - 1]).is_err());
         assert!(loaded.mb.map == before);
 
-        // Format 15 has no field for the MBC1 low ROM bank. A state alone
-        // rebuilds it from the mode and the high bank register, and so does
-        // a state with its runtime record, on a machine that last held
-        // another low bank.
+        // Format 15 has no field for the MBC1 low ROM bank, so a load rebuilds
+        // it from the mode and the high bank register.
         let mut saved = machine(0x03, false);
         for (address, value) in [(0xff50, 1), (0x6000, 1), (0x4000, 1)] {
             saved.write(address, value);
@@ -1916,8 +1824,7 @@ mod tests {
         }
     }
 
-    /// SameSuite gbc_dma_cont: a general transfer copies at once, and the
-    /// next one continues from where it stopped.
+    /// From SameSuite gbc_dma_cont.
     #[test]
     fn general_dma_copies_at_once_and_continues_from_its_counters() {
         let mut m = hdma_machine();
@@ -1955,7 +1862,6 @@ mod tests {
         loaded.load_execution(body, &runtime, 0).unwrap();
         assert_eq!(loaded.mb.hdma.stall, 72);
 
-        // The CPU waits the copy out while the devices run on.
         let pc = m.cpu.pc;
         let start = m.cpu.cycles;
         while m.mb.hdma.stall != 0 {
@@ -1978,10 +1884,8 @@ mod tests {
         assert_eq!(resumed.save_state().unwrap(), m.save_state().unwrap());
     }
 
-    /// SameSuite gdma_addr_mask and hdma_lcd_off: the low four address bits
-    /// are dropped and the destination keeps 13 bits. With the LCD off an
-    /// HBlank transfer copies its first block at once and no more, and a
-    /// write with bit 7 clear pauses it.
+    /// From SameSuite gdma_addr_mask and hdma_lcd_off. The low four address bits
+    /// are dropped and the destination keeps 13 bits.
     #[test]
     fn hdma_masks_its_addresses_and_copies_one_block_with_the_lcd_off() {
         let mut m = hdma_machine();
@@ -2013,9 +1917,7 @@ mod tests {
         assert_eq!(vram(&mut m, 0x8810, 1), [0xaa]);
     }
 
-    /// SameSuite hdma_mode0: a transfer started in mode 0 copies its first
-    /// block at once. After that it copies one block as each line enters
-    /// mode 0.
+    /// From SameSuite hdma_mode0. Started in mode 0, it copies its first block at once.
     #[test]
     fn hblank_dma_copies_a_block_as_each_line_enters_mode_0() {
         let mut m = hdma_machine();
@@ -2048,8 +1950,7 @@ mod tests {
         assert_eq!(vram(&mut m, 0x8800, 17), counting(0x80, 16, 16));
     }
 
-    /// A halted CPU takes no block, but one that halted outside mode 0 and
-    /// wakes in mode 0 takes one before it runs on, as in SameBoy.
+    /// As in SameBoy, for a CPU that halted outside mode 0.
     #[test]
     fn a_halted_cpu_takes_a_block_only_as_it_wakes_in_mode_0() {
         let mut m = hdma_machine();

@@ -6,9 +6,9 @@ from pyboy_rs import Sound
 
 @pytest.fixture
 def hardware_wave_index(oracle, monkeypatch):
-    """PyBoy 2.7.0 sends CGB wave RAM accesses during playback to the byte at
-    the sample position modulo 16. pyboy-rs sends them to the byte holding the
-    sample being played (docs/compatibility.md), so the oracle does the same."""
+    """Patches the oracle to send CGB wave RAM accesses during playback to the byte being played.
+
+    PyBoy 2.7.0 uses the sample position modulo 16 (docs/compatibility.md)."""
     wave = oracle.sound.WaveChannel
     get, put = wave.getwavebyte, wave.setwavebyte
 

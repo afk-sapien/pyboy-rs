@@ -1,7 +1,6 @@
 """Cartridge real-time clock: PyBoy 2.7.0 ``.rtc`` files and the deterministic clock.
 
-Every cartridge here is synthetic. The program below latches the clock and
-copies the five registers into work RAM, so tests observe what a game observes.
+The synthetic cartridge latches the clock and copies the five registers into work RAM.
 """
 
 import atexit
@@ -16,13 +15,14 @@ from pathlib import Path
 import pytest
 from pyboy import PyBoy
 from pyboy_rs import PyBoy as RustPyBoy
+from conftest import fix_checksum
 
 SECOND, MINUTE, HOUR, DAY = 1, 60, 3600, 86400
 WRAM = 0xC000
 
 
 def _bootrom():
-    # Jump over nothing, then unmap the boot ROM and fall into the cartridge.
+    # Jump to 0xFC, unmap the boot ROM and fall into the cartridge.
     code = bytearray(256)
     code[0:3] = bytes((0xC3, 0xFC, 0x00))
     code[0xFC:0x100] = bytes((0x3E, 0x01, 0xE0, 0x50))
@@ -55,7 +55,7 @@ def cartridge(carttype=0x10):
     data[0x147] = carttype
     data[0x148] = 4
     data[0x149] = 3
-    data[0x14D] = (-sum(data[0x134:0x14D]) - 25) & 255
+    fix_checksum(data)
     return bytes(data)
 
 
@@ -77,25 +77,14 @@ def upstream(carttype=0x10, rtc=None, ram=None):
     return pb
 
 
-def upstream_file(pb):
+def stopped_file(pb):
     out = io.BytesIO()
     pb.stop(ram_file=io.BytesIO(), rtc_file=out)
     return out.getvalue()
 
 
-def rust_file(pb):
-    out = io.BytesIO()
-    pb.stop(ram_file=io.BytesIO(), rtc_file=out)
-    return out.getvalue()
-
-
-# Intentional divergence from PyBoy 2.7.0: in this port the halt flag stops the
-# clock. A halted clock is written to a file as the base that shows its frozen
-# reading now. A loaded halted file freezes at its first use (the next frame),
-# so it writes back unchanged until then. After that, with a host clock, it
-# moves forward by the host time between the freeze and the write. PyBoy
-# ignores the flag and always writes the base back unchanged. Running files
-# are unaffected and still byte identical.
+# Intentional divergence: PyBoy 2.7.0 ignores the halt flag and writes the base back unchanged. Here
+# a halted clock freezes at its first frame, and its written base then moves forward with host time.
 def assert_same_file(produced, expected, slack=5.0):
     assert produced[8:] == expected[8:]
     if produced == expected:
@@ -118,8 +107,8 @@ def observed(pb, frames=3):
 ])
 def test_file_round_trip_is_byte_identical_to_pyboy(timezero, halt, carry):
     data = rtc_file(timezero, halt, carry)
-    assert upstream_file(upstream(rtc=data)) == data
-    assert rust_file(rust(rtc=data)) == data
+    assert stopped_file(upstream(rtc=data)) == data
+    assert stopped_file(rust(rtc=data)) == data
 
 
 def test_halted_file_round_trip_is_exact_on_a_locked_clock():
@@ -142,20 +131,20 @@ def test_halted_file_round_trip_is_exact_on_a_locked_clock():
 
 def test_fresh_files_cross_load_with_pyboy():
     before = time.time()
-    produced = upstream_file(upstream())
+    produced = stopped_file(upstream())
     assert len(produced) == 10
     assert before - 5 < struct.unpack_from("<d", produced)[0] < time.time() + 5
-    assert rust_file(rust(rtc=produced)) == produced
-    fresh = rust_file(rust())
+    assert stopped_file(rust(rtc=produced)) == produced
+    fresh = stopped_file(rust())
     assert len(fresh) == 10
     assert before - 5 < struct.unpack_from("<d", fresh)[0] < time.time() + 5
-    assert upstream_file(upstream(rtc=fresh)) == fresh
+    assert stopped_file(upstream(rtc=fresh)) == fresh
 
 
 def test_trailing_bytes_are_ignored_like_pyboy():
     data = rtc_file(1_650_000_000.0, 1, 0)
-    assert upstream_file(upstream(rtc=data + b"junk")) == data
-    assert rust_file(rust(rtc=data + b"junk")) == data
+    assert stopped_file(upstream(rtc=data + b"junk")) == data
+    assert stopped_file(rust(rtc=data + b"junk")) == data
 
 
 @pytest.mark.parametrize("bad", [b"", bytes(9)])
@@ -170,8 +159,7 @@ def test_short_files_fail_in_both(bad):
     rtc_file(float("nan")), rtc_file(float("inf")), rtc_file(1e9, 2, 0), rtc_file(1e9, 0, 3),
 ])
 def test_values_pyboy_would_accept_but_cannot_use_are_rejected(bad):
-    # PyBoy loads these verbatim and then returns corrupt register bytes or NaN
-    # times. Documented deviation: the Rust port refuses them.
+    # PyBoy loads these and then returns corrupt register bytes or NaN times.
     upstream(rtc=bad)
     with pytest.raises(ValueError):
         rust(rtc=bad)
@@ -204,16 +192,14 @@ def test_day_counter_overflow_matches_pyboy():
 
 
 def test_game_register_write_sets_the_counter_unlike_pyboy():
-    # Intentional divergence from PyBoy 2.7.0. PyBoy subtracts an elapsed
-    # minutes term and the value from the base, which moves every counter. This
-    # port sets exactly the written counter, as Pan Docs describes.
+    # Intentional divergence (Pan Docs): a PyBoy 2.7.0 write moves every counter.
     data = rtc_file(1_000_000.0)
     ports = {}
     for name, pb in (("pyboy", upstream(rtc=data)), ("rust", rust(rtc=data))):
         pb.memory[0x0000] = 0x0A
         pb.memory[0x4000] = 0x09
         pb.memory[0xA000] = 7
-        ports[name] = rust_file(pb) if name == "rust" else upstream_file(pb)
+        ports[name] = stopped_file(pb)
     before = rust(rtc=data).rtc_registers()
     after = rust(rtc=ports["rust"]).rtc_registers()
     assert after["minutes"] == 7
@@ -223,8 +209,8 @@ def test_game_register_write_sets_the_counter_unlike_pyboy():
 
 def test_non_rtc_cartridge_ignores_rtc_files():
     data = rtc_file(1_700_000_000.0)
-    for pb, finish in ((upstream(0x13, rtc=data), upstream_file), (rust(0x13, rtc=data), rust_file)):
-        assert finish(pb) == b""
+    for pb in (upstream(0x13, rtc=data), rust(0x13, rtc=data)):
+        assert stopped_file(pb) == b""
     pb = rust(0x13)
     assert not pb.rtc_present
     for call in (pb.rtc_export, pb.rtc_registers, pb.rtc_state, pb.lock_clock, pb.clock_now):
@@ -249,8 +235,7 @@ def test_stop_without_save_writes_nothing_and_constructor_file_is_the_default_ta
 
 
 def test_stop_replaces_a_longer_existing_file():
-    # PyBoy overwrites the first ten bytes in place and leaves the rest; a
-    # stale tail would make the file look different, so the port truncates.
+    # PyBoy overwrites the first ten bytes in place and leaves the rest.
     out = io.BytesIO(b"x" * 40)
     pb = rust()
     pb.stop(ram_file=io.BytesIO(), rtc_file=out)
@@ -267,9 +252,7 @@ def test_export_import_and_state_agree_with_pyboy(halt):
     state.seek(0)
     reference = upstream()
     reference.load_state(state)
-    # PyBoy writes back the base it loaded. A halted clock here moves with
-    # the host clock (see assert_same_file), so only running files are exact.
-    assert_same_file(upstream_file(reference), rtc_file(base, halt, 1))
+    assert_same_file(stopped_file(reference), rtc_file(base, halt, 1))
     assert_same_file(pb.rtc_export(), rtc_file(base, halt, 1))
     other = rust()
     other.rtc_import(pb.rtc_export())
@@ -338,7 +321,7 @@ def test_advance_and_frame_following_are_the_only_ways_time_moves():
     frames = following.frame_count
     assert following.clock_now() == start + frames * 4389 / 262144
     assert following.rtc_state()["follow_frames"]
-    # 1200 frames is about 20 s; the next latch sees it.
+    # 1200 frames is about 20 s.
     assert 19 <= observed(following, 2)[0] <= 20
     assert following.rtc_state()["locked"]
 
@@ -408,7 +391,6 @@ def test_lock_state_round_trips_for_exact_resume():
     first.save_state(state)
     assert lock == {"base": base + 90, "offset": 11.5, "frames": 300, "follow_frames": True}
 
-    # A new machine has a different lock until the saved fields are restored.
     second = rust(rtc=rtc_file(base))
     second.lock_clock(at=5.0)
     state.seek(0)
@@ -507,7 +489,6 @@ def test_advance_clock_checks_the_running_offset():
         pb.advance_clock(5e14 + 1e9)
     lock = pb.clock_lock_state()
     assert lock["offset"] == 5e14 and math.isfinite(pb.clock_now())
-    # The clock stays usable: game writes and exported state remain loadable.
     pb.tick(2, False)
     pb.set_rtc_registers(seconds=3)
     state = io.BytesIO()

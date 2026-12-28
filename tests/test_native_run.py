@@ -1,9 +1,6 @@
 """tick runs frames that need no Python between them in one native call.
 
-These tests check the edges of those runs (queued input, hooks, pausing, reads
-and the run limit) against the one-frame path that tick took before and still
-takes for recordings and the last frame of a read, and against digests of
-pyboy-rs's own runs (tests/digests).
+These runs must match the one-frame path that recordings and the last frame of a read take.
 """
 
 import io
@@ -11,24 +8,17 @@ import io
 import pytest
 from pyboy import PyBoy as Reference
 from pyboy.utils import WindowEvent
-from pyboy_rs import PyBoy
 from pyboy_rs import pyboy as module
 from pyboy_rs.pyboy import NATIVE_RUN
 from test_api import state
+from test_execution import machine as native
 from test_machine import DEMO
 
-# Where the demo ROM runs: the boot ROM hands over once, in frame 64. The
-# first loop runs about 40 times a frame in frames 65 to 82, the second about
-# 34 times a frame in frames 83 to 89.
+# Demo ROM addresses: the boot hand-over in frame 64, a loop that runs about 40 times a frame in
+# frames 65 to 82, and one that runs about 34 times a frame in frames 83 to 89.
 HANDOVER = 0x100
 EARLY = 0x17b
 LATE = 0x1a0
-
-
-def native(cgb=False):
-    emulator = PyBoy(DEMO, cgb=cgb)
-    emulator.set_emulation_speed(0)
-    return emulator
 
 
 def observed(emulator):
@@ -37,13 +27,12 @@ def observed(emulator):
 
 
 def one_frame_path(monkeypatch):
-    """From here on tick runs one frame at a time, as before native runs."""
+    """From here on tick runs one frame at a time."""
     monkeypatch.setattr(module.PyBoy, "_native_run", lambda self, remaining, read_range: 0)
 
 
 def settle(machine, frames):
-    # Unrendered frames, then one rendered frame once the demo shows its
-    # window, as a caller that renders only some frames does.
+    # Renders only the last frame, as a caller that renders some frames does.
     machine.tick(frames - 1, False, True)
     machine.tick(1, True, False)
 
@@ -66,8 +55,7 @@ class CountingMachine:
 def queued_input(cgb):
     with native(cgb) as machine:
         settle(machine, 70)
-        # Due inside the first run, at the end of the first full run, one
-        # frame later, and in the third run.
+        # Due inside the first run, at its full length, one frame later, and in the third run.
         machine.button("a", delay=3)
         machine.send_input(int(WindowEvent.PRESS_ARROW_RIGHT), NATIVE_RUN)
         machine.send_input(int(WindowEvent.RELEASE_ARROW_RIGHT), NATIVE_RUN + 1)
@@ -124,8 +112,7 @@ def test_hooks_inside_a_run_match_the_one_frame_path(monkeypatch, digests):
 
 
 def scenario():
-    """Runs every case that ends or shortens a native run and returns what a
-    caller can see."""
+    """Every case that ends or shortens a native run."""
     with native() as emulator:
         log = []
 
@@ -172,9 +159,7 @@ def test_runs_match_the_one_frame_path(monkeypatch):
 @pytest.mark.parametrize("one_frame", [False, True])
 @pytest.mark.parametrize("count", [65, 100])
 def test_a_hook_that_stops_the_emulator_ends_tick(one_frame, count, monkeypatch):
-    # The hook stops the emulator in frame 64, the 65th frame. As in PyBoy
-    # 2.7.0, that frame ends, no later frame runs, and tick returns False
-    # unless the stop came in the last frame asked for.
+    # The hook stops in the 65th frame. tick returns False unless that was the last frame asked for.
     if one_frame:
         one_frame_path(monkeypatch)
     with Reference(io.BytesIO(DEMO.read_bytes()), window="null") as ref, native() as emulator:

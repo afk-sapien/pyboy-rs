@@ -3,21 +3,18 @@ import io
 import pytest
 from pyboy import PyBoy as Reference
 from pyboy_rs import PyBoy
+from conftest import saved_state
 from test_machine import DEMO
 
 
 def state(emulator):
-    """The format 15 state PyBoy saves, which for pyboy-rs is the body before
-    its own section."""
-    stream = io.BytesIO()
-    emulator.save_state(stream)
-    data = stream.getvalue()
+    """The format 15 state, without the pyboy-rs section."""
+    data = saved_state(emulator)
     return emulator.state_body(data) if isinstance(emulator, PyBoy) else data
 
 
 def cross_load(ref, native):
-    """PyBoy 2.7.0 loads the state pyboy-rs saves and saves it back byte for
-    byte, and pyboy-rs loads that and saves the same state."""
+    """Each emulator loads the other's state and saves it back byte for byte."""
     body = state(native)
     ref.load_state(io.BytesIO(body))
     assert state(ref) == body
@@ -25,10 +22,8 @@ def cross_load(ref, native):
     assert state(native) == body
 
 
-# The demo ROM's boot polls LY, which pyboy-rs reads as on hardware, a few
-# cycles ahead of PyBoy 2.7.0, so the two runs split once the LCD is on
-# (docs/compatibility.md). These tests check the API shapes against PyBoy and
-# the output against digests of pyboy-rs's own runs (tests/digests).
+# The boot ROM polls LY, which pyboy-rs reads a few cycles ahead of PyBoy 2.7.0, so the runs split
+# once the LCD is on (docs/compatibility.md). Output is checked against digests, not PyBoy.
 
 
 @pytest.mark.parametrize("cgb", [False, True])
@@ -106,8 +101,7 @@ def test_bounds_are_checked_and_invalid_writes_are_atomic():
 
 
 def test_empty_slices_read_as_empty_lists():
-    # PyBoy 2.7.0 raises for memory[a:a]. This port returns an empty list, like
-    # a Python sequence, and an empty write changes nothing.
+    # PyBoy 2.7.0 raises for memory[a:a].
     with PyBoy(DEMO) as native:
         before = native.memory[0xc000:0xc010]
         for key in (slice(0xc000, 0xc000), slice(0, 0), slice(65536, 65536), (1, slice(0xd000, 0xd000))):

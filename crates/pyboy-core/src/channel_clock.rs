@@ -1,23 +1,16 @@
 // SPDX-License-Identifier: LGPL-3.0-only
 //! Closed-form period timers for the four sound channels.
 //!
-//! Each generated `tick` in `channels.rs` reloads its period timer one period
-//! at a time and moves the waveform position or the noise register one step per
-//! reload. With a short period (the wave channel's 2 cycles, the noise
-//! channel's default 8) that is thousands of iterations a frame, and it runs
-//! even with sampling off because the channel state is part of a save state.
-//! These functions reach the same timer, waveform position and noise register
-//! in a bounded number of operations. The generated loops stay the reference,
-//! and they still run for any state this closed form does not cover.
+//! They give the same state as the `tick` loops in `channels.rs`, which take
+//! one iteration per period, thousands a frame for a short period. The loops
+//! are the reference, and still run for any state the closed form does not cover.
 
-use crate::channels::{NoiseChannel, SweepChannel, ToneChannel, WaveChannel};
+use crate::channels::{NoiseChannel, ToneChannel, WaveChannel};
 
-/// Divides by one channel's period with a cached reciprocal. A 64-bit
-/// division costs tens of cycles, and a period shorter than the time between
-/// two samples reloads more than once on most ticks. For a dividend and a
-/// divisor below 2^32 the quotient is `ceil(2^64 / d) * n >> 64`, which is
-/// exact (Lemire, Kaser and Kurz, "Faster Remainder by Direct Computation",
-/// 2019). Anything else uses the division.
+/// Divides by one channel's period with a cached reciprocal, as a 64-bit
+/// division costs tens of cycles. Below 2^32 the quotient is exactly
+/// `ceil(2^64 / d) * n >> 64` (Lemire, Kaser and Kurz, "Faster Remainder by
+/// Direct Computation", 2019).
 #[derive(Debug, Clone, Default)]
 pub struct Divider {
     divisor: u64,
@@ -39,8 +32,8 @@ impl Divider {
     }
 }
 
-/// The timer after `timer <= 0` has been reloaded until positive, and the
-/// number of reloads. `period` must be positive.
+/// Reloads `timer <= 0` until positive. Returns it and the number of reloads.
+/// `period` must be positive.
 #[inline(always)]
 fn reload(timer: i64, period: i64, divider: &mut Divider) -> (i64, i64) {
     if timer + period > 0 {
@@ -52,7 +45,7 @@ fn reload(timer: i64, period: i64, divider: &mut Divider) -> (i64, i64) {
 }
 
 /// Runs a square or wave timer forward. Returns false, with nothing changed,
-/// when the caller must fall back to the generated loop.
+/// when the caller must run the channel's `tick` instead.
 #[inline(always)]
 fn step_frames(
     timer: &mut i64,
@@ -76,24 +69,10 @@ fn step_frames(
     true
 }
 
-/// Same result as `ToneChannel::tick`.
+/// Same result as `ToneChannel::tick`, which the sweep channel shares.
 #[inline]
 pub fn advance_tone(channel: &mut ToneChannel, cycles: i64, divider: &mut Divider) {
     let ToneChannel {
-        periodtimer,
-        period,
-        waveframe,
-        ..
-    } = channel;
-    if !step_frames(periodtimer, *period, waveframe, 8, cycles, divider) {
-        channel.tick(cycles);
-    }
-}
-
-/// Same result as `SweepChannel::tick`.
-#[inline]
-pub fn advance_sweep(channel: &mut SweepChannel, cycles: i64, divider: &mut Divider) {
-    let SweepChannel {
         periodtimer,
         period,
         waveframe,
@@ -121,12 +100,9 @@ pub fn advance_wave(channel: &mut WaveChannel, cycles: i64, divider: &mut Divide
 /// Same result as `NoiseChannel::tick`.
 ///
 /// One step shifts the register right and writes the tap `bit0 ^ bit1` into
-/// bit 14, and also into bit 6 in 7-bit mode. Bit i after k steps is therefore
-/// bit i + k of the old register when that is still inside it, and the tap
-/// written k - j steps ago otherwise. The taps of the next k steps depend only
-/// on the old register while k is at most 14 (6 for the separate 7-bit low
-/// part), so they are `(r ^ r >> 1)` masked to k bits. One update covers that
-/// many steps.
+/// bit 14, and into bit 6 in 7-bit mode. The next k taps depend only on the old
+/// register while k is at most 14 (6 in 7-bit mode), so they are `r ^ r >> 1`
+/// masked to k bits and one update covers k steps.
 #[inline]
 pub fn advance_noise(channel: &mut NoiseChannel, cycles: i64, divider: &mut Divider) {
     let left = channel.periodtimer - cycles;
@@ -165,6 +141,7 @@ pub fn advance_noise(channel: &mut NoiseChannel, cycles: i64, divider: &mut Divi
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::channels::SweepChannel;
 
     pub(crate) struct Lcg(pub u64);
 
@@ -253,8 +230,7 @@ pub(crate) mod tests {
         }
     }
 
-    // Covers short and long periods, many reloads in one call, timers left at
-    // zero, both noise widths, and the states that fall back to the loop.
+    // Includes timers at zero and states that fall back to the loop.
     #[test]
     fn every_channel_matches_the_generated_loop() {
         let mut rng = Lcg(0x5eed);
@@ -292,7 +268,7 @@ pub(crate) mod tests {
             sweep.waveframe = frame;
             let mut expected = sweep.clone();
             expected.tick(cycles);
-            advance_sweep(&mut sweep, cycles, &mut dividers[1]);
+            advance_tone(&mut sweep, cycles, &mut dividers[1]);
             assert_eq!(format!("{sweep:?}"), format!("{expected:?}"));
 
             wave.period = period;

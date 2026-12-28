@@ -15,24 +15,14 @@ import time
 from . import _native
 from .diagnostics import ReplayDivergence, compare, snapshot, validate_checkpoints, validate_ranges
 
-# What a checkpoint needs from the build that restores it: the hardware state
-# layout (PyBoy 2.7.0 format 15) and the execution runtime layout. A rebuilt or
-# other-platform wheel with the same layouts restores it. The build identity is
-# still recorded for provenance but is no longer a condition.
-#
-# A state is format 15 followed by the pyboy-rs section, named by the section
-# version. A checkpoint from before the section, from pyboy-rs 0.1.9 and
-# older, holds format 15 alone, and its recording hashes that. A replay of
-# such a recording hashes the format 15 body only, so it still verifies.
+# A checkpoint restores on any build that reads its state and runtime formats.
+# pyboy-rs 0.1.9 and older saved and hashed format 15 alone, without the pyboy-rs section.
 LEGACY_STATE_FORMAT = 'pyboy-format-15'
 STATE_FORMAT = f'{LEGACY_STATE_FORMAT}+pyboy-rs-{_native.STATE_SECTION_VERSION}'
 STATE_FORMATS = (LEGACY_STATE_FORMAT,) + tuple(f'{LEGACY_STATE_FORMAT}+pyboy-rs-{version}'
                                                for version in range(1, _native.STATE_SECTION_VERSION + 1))
-# Runtime format 2 adds a halted clock's frozen reading, and format 3 a VRAM
-# transfer's copy in progress. The native layer writes format 3 only while a
-# copy is in progress or a halted CPU has a transfer active, format 2 only
-# while a clock is halted, and format 1, the layout of 0.1.1, otherwise. So a
-# checkpoint records the format its runtime bytes use.
+# The native layer writes the lowest format that fits: 3 while a VRAM copy is in progress or a halted
+# CPU holds a transfer past an LCD mode change, 2 while a clock is halted, 1 otherwise.
 RUNTIME_FORMAT = 3
 COMPAT = {'state_format': STATE_FORMAT, 'runtime_format': RUNTIME_FORMAT}
 READABLE_COMPAT = tuple({'state_format': state, 'runtime_format': version}
@@ -45,6 +35,16 @@ def integer(value, name, minimum=0):
     if type(value) is not int or value < minimum:
         raise ValueError(f'{name} must be an integer >= {minimum}')
     return value
+
+
+def _check_buttons(buttons, message):
+    if any(b not in BUTTONS for b in buttons) or len(set(buttons)) != len(buttons):
+        raise ValueError(message)
+
+
+def _check_event(event, message):
+    if type(event) is not int or not 0 <= event <= 16:
+        raise ValueError(message)
 
 
 @lru_cache(maxsize=1)
@@ -80,8 +80,7 @@ class Execution:
     def start_sequence(self, steps):
         """Each step is (buttons, frames). Empty buttons means release and wait.
 
-        Buttons are the complete controller state for that step. Starting a
-        sequence requires an empty input queue. It never advances time itself.
+        Buttons are the whole controller state. Raises RuntimeError if input is queued.
         """
         self._idle()
         if self._sequence is not None or self._events or self._queued_input:
@@ -89,8 +88,7 @@ class Execution:
         normalized = []
         for buttons, frames in steps:
             buttons = tuple(buttons)
-            if any(b not in BUTTONS for b in buttons) or len(set(buttons)) != len(buttons):
-                raise ValueError('Expected distinct controller buttons')
+            _check_buttons(buttons, 'Expected distinct controller buttons')
             if len(normalized) >= 4096:
                 raise ValueError('A sequence supports at most 4096 steps')
             normalized.append((buttons, integer(frames, 'frames', 1)))
@@ -115,8 +113,7 @@ class Execution:
     def run_sequence(self, max_frames, *, render=True, sound=True, cancelled=None, _before_frame=None):
         """Resume up to max_frames, checking cancellation between frames.
 
-        Cancellation retains progress. cancel_sequence explicitly abandons it.
-        Ordinary tick is prohibited while a sequence is pending.
+        Cancellation keeps the progress, and tick raises until the sequence ends or cancel_sequence drops it.
         """
         self._idle()
         integer(max_frames, 'max_frames')
@@ -180,9 +177,7 @@ class Execution:
                          'quitting': self._quitting, 'hooks': sorted(self._hooks),
                          'hook_opcodes': [(bank, address, self._hooks[bank, address][0])
                                           for bank, address in sorted(self._hooks)],
-                         'patches': [(bank, address, self.memory[bank, address])
-                                     for (bank, address), original in sorted(self.memory._rom_original.items())
-                                     if self.memory[bank, address] != original]})
+                         'patches': self.memory._overlays()})
 
     def _validate_execution(self, checkpoint):
         checkpoint = deepcopy(checkpoint)
@@ -222,12 +217,10 @@ class Execution:
         if frame > 2**64 - 1 or not isinstance(checkpoint['state'], bytes):
             raise ValueError('Invalid hardware state or frame')
         for event in checkpoint['events']:
-            if type(event) is not int or not 0 <= event <= 16:
-                raise ValueError('Invalid input event')
+            _check_event(event, 'Invalid input event')
         for deadline, event in checkpoint['scheduled']:
             integer(deadline, 'deadline', frame + 1)
-            if type(event) is not int or not 0 <= event <= 16:
-                raise ValueError('Invalid scheduled event')
+            _check_event(event, 'Invalid scheduled event')
         for flag in ('paused', 'quitting'):
             if type(checkpoint[flag]) is not bool:
                 raise ValueError('Invalid execution flag')
@@ -237,8 +230,7 @@ class Execution:
             if not steps:
                 raise ValueError('Empty sequence')
             for buttons, frames in steps:
-                if any(b not in BUTTONS for b in buttons) or len(set(buttons)) != len(buttons):
-                    raise ValueError('Invalid sequence buttons')
+                _check_buttons(buttons, 'Invalid sequence buttons')
                 integer(frames, 'frames', 1)
             index = integer(sequence['index'], 'index')
             if index >= len(steps):
@@ -255,9 +247,8 @@ class Execution:
         if self._recording is not None:
             raise RuntimeError('Stop recording before restoring')
         checkpoint = self._validate_execution(checkpoint)
-        # A checkpoint without clock data was saved with a host-following clock. Restoring it
-        # releases any lock (without shifting the base timestamp), so the result never mixes a
-        # fake locked time with a host-relative base. The previous lock returns if the restore fails.
+        # No clock data means a host-following clock, so restoring releases any lock. A locked time
+        # must not mix with a host-relative base.
         has_clock = self._machine.rtc_present()
         previous = self._machine.clock_lock_state() if has_clock else None
         if has_clock:
@@ -333,8 +324,7 @@ class Execution:
             raise ValueError('Recording frame count mismatch')
         for row in recording['frames']:
             for event in row['events']:
-                if type(event) is not int or not 0 <= event <= 16:
-                    raise ValueError('Invalid recorded input')
+                _check_event(event, 'Invalid recorded input')
             if any(type(row[k]) is not bool for k in ('render', 'sound')):
                 raise ValueError('Invalid recorded media flags')
         if hashlib.sha256(final['state']).hexdigest() != recording['final_sha256']:
@@ -348,17 +338,14 @@ class Execution:
         return True
 
     def replay(self, recording):
-        """Replay trusted local data, rejecting incompatible formats and divergence.
+        """Replay a trusted recording. Raises ValueError on a bad format and ReplayDivergence on a mismatch.
 
-        Captures applied inputs and media flags at each emulated frame, including
-        inputs generated by sequences. External hook context must be reset by
-        the caller. This does not serialize arbitrary Python callback state.
+        The caller must reset any state its hooks keep.
         """
         self._idle()
         if self._recording is not None:
             raise RuntimeError('Stop recording before replay')
         recording, initial, final, checkpoints, ranges = self._checked_recording(recording)
-        # A recording from before the pyboy-rs section hashed format 15 alone.
         body = initial.get('compat', {}).get('state_format') == LEGACY_STATE_FORMAT
         self.restore_execution(initial)
         self._sequence = None

@@ -6,8 +6,7 @@ from .pyboy import PyBoy
 
 __version__ = "0.2.1"
 
-# Capabilities of this build, independent of the version number. Consumers
-# should test membership here rather than comparing versions.
+# Capabilities of this build. Test membership here instead of comparing versions.
 FEATURES = frozenset({"rtc_file", "clock_lock", "clock_lock_state", "advance_clock", "export_rtc",
                       "rtc_export_follows_host", "checkpoint_clock_lock", "bank_bytes",
                       "rtc_register_writes", "rtc_halt", "empty_memory_slices", "exact_state_reload",

@@ -5,13 +5,14 @@ import pytest
 from pyboy import PyBoy
 import pyboy_rs
 from pyboy_rs import Machine, STATE_SECTION_SINCE, STATE_SECTION_VERSION
+from conftest import saved_state
 from test_machine import DEMO
 
 
 def body(native, state):
-    """The format 15 body of a pyboy-rs state, after checking that the state
-    is that body and a whole pyboy-rs section. A save writes version 3, as
-    0.2.0 does, unless the state needs a field of the current version."""
+    """The format 15 body of a pyboy-rs state, after checking the section that follows it.
+
+    A save writes section version 3 unless the state needs a field of the current version."""
     head = native.state_body(state)
     section = state[len(head):]
     assert state[:len(head)] == head
@@ -28,11 +29,9 @@ def test_expired_serial_deadline_preserves_compiled_scheduler_and_sweep(sampling
     reference.set_emulation_speed(0)
     try:
         reference.tick(90)
-        stream = io.BytesIO()
-        reference.save_state(stream)
-        checkpoint = bytearray(stream.getvalue())
-        # Format 15 DMG state. Sleep the CPU with interrupts disabled and
-        # expire the inactive serial deadline as in a long-running session.
+        checkpoint = bytearray(saved_state(reference))
+        # Sleep the CPU with interrupts disabled and expire the inactive serial deadline,
+        # as in a long session. The offsets are for a DMG format 15 state.
         checkpoint[17:23] = bytes((0, 1, 0, 0, 0, 0))
         struct.pack_into('<q', checkpoint, len(checkpoint) - 24, -1)
         serial_clock = struct.unpack_from('<Q', checkpoint, len(checkpoint) - 16)[0]
@@ -60,9 +59,7 @@ def test_expired_serial_deadline_preserves_compiled_scheduler_and_sweep(sampling
             reference.tick(1, False, sampling)
             native.begin_frame(False, sampling)
             assert native.run_frame()
-            expected = io.BytesIO()
-            reference.save_state(expected)
-            assert body(native, native.save_state()) == expected.getvalue()
+            assert body(native, native.save_state()) == saved_state(reference)
     finally:
         reference.stop(save=False)
 
@@ -80,26 +77,18 @@ def test_state_bytes_and_cross_loading(cgb, digests):
                 state = native.save_state()
                 actual = body(native, state)
                 if frame == 0:
-                    # The boot ROM keeps the LCD off in frame 0, where no LCD
-                    # timing reaches the CPU, so the body is PyBoy 2.7.0's.
-                    # Later the runs split (test_machine.LCD_OFF_FRAMES).
+                    # Later frames split from PyBoy 2.7.0 (test_machine.LCD_OFF_FRAMES).
                     reference.tick()
-                    stream = io.BytesIO()
-                    reference.save_state(stream)
-                    expected = stream.getvalue()
+                    expected = saved_state(reference)
                     assert len(actual) == len(expected)
                     mismatch = next((i for i, (a,b) in enumerate(zip(actual, expected)) if a != b), None)
                     assert mismatch is None, (frame, mismatch, actual[mismatch:mismatch+16], expected[mismatch:mismatch+16])
                 digests.check(f"frame {frame}", actual)
-                # PyBoy reads format 15, leaves the pyboy-rs section unread,
-                # and saves the body back byte for byte.
+                # PyBoy leaves the pyboy-rs section unread.
                 reference.load_state(io.BytesIO(state))
-                stream = io.BytesIO()
-                reference.save_state(stream)
-                assert stream.getvalue() == actual
-                # A state without the section, as PyBoy and pyboy-rs 0.1.9
-                # save it, loads with nothing in progress.
-                native.load_state(stream.getvalue())
+                assert saved_state(reference) == actual
+                # A state without the section loads with nothing in progress.
+                native.load_state(actual)
                 assert native.save_state() == state
     finally:
         reference.stop(save=False)
@@ -112,9 +101,7 @@ def test_state_body_helper_and_section_constants():
     with pyboy_rs.PyBoy(DEMO) as emulator:
         emulator.set_emulation_speed(0)
         emulator.tick(30)
-        stream = io.BytesIO()
-        emulator.save_state(stream)
-        state = stream.getvalue()
+        state = saved_state(emulator)
         head = emulator.state_body(state)
         assert head == body(emulator._machine, state)
         assert emulator.state_body(head) == head
@@ -127,9 +114,7 @@ def test_state_body_helper_and_section_constants():
         assert emulator.state_body(bytes(newer)) == head
         with pytest.raises(ValueError, match=r'needs pyboy-rs 9\.9\.9 or newer'):
             emulator.load_state(io.BytesIO(bytes(newer)))
-        stream = io.BytesIO()
-        emulator.save_state(stream)
-        assert stream.getvalue() == state
+        assert saved_state(emulator) == state
 
 
 def test_bad_state_rejected_without_mutation():

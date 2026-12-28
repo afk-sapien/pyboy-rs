@@ -5,25 +5,20 @@ Use temporary copies of user saves. Only hashes and timings enter the report.
 """
 
 import argparse
-import hashlib
 import io
 import json
 import os
 from pathlib import Path
 import platform
 import random
-import statistics
 import subprocess
 import sys
 import tempfile
 import time
 
+from benchmark import ROOT, cpu_model, digest as sha, save_outputs, timing
+
 BUTTONS = ("right", "down", "left", "up", "a", "a", "b", "a")
-ROOT = Path(__file__).resolve().parents[1]
-
-
-def sha(path):
-    return hashlib.sha256(Path(path).read_bytes()).hexdigest()
 
 
 def worker(args):
@@ -54,15 +49,7 @@ def worker(args):
                     machine.tick(1, True, args.mode == "audio")
         observations.extend(machine.memory[address] for address in (0xd35e, 0xd361, 0xd362, 0xd057))
     elapsed = time.perf_counter() - start
-    # The format 15 body, which PyBoy saves too, so the outputs compare.
-    stream = io.BytesIO()
-    machine.save_state(stream)
-    state = stream.getvalue()
-    if hasattr(machine, "state_body"):
-        state = machine.state_body(state)
-    Path(str(args.prefix) + ".state").write_bytes(state)
-    Path(str(args.prefix) + ".rgba").write_bytes(bytes(machine.screen.raw_buffer))
-    Path(str(args.prefix) + ".audio").write_bytes(bytes(machine.sound.raw_buffer[:machine.sound.raw_buffer_head]))
+    save_outputs(machine, args.prefix)
     Path(str(args.prefix) + ".trace").write_bytes(observations)
     machine.stop(save=False)
     print(json.dumps({"seconds": elapsed}))
@@ -83,8 +70,7 @@ def run(args):
                      "platform": platform.platform(), "python": sys.version,
                      "pyboy_version": version("pyboy"),
                      "rustc": subprocess.check_output(["rustc", "--version"], text=True).strip(),
-                     "cpu_model": next(line.split(":", 1)[1].strip() for line in Path("/proc/cpuinfo").read_text().splitlines()
-                                       if line.startswith("model name")),
+                     "cpu_model": cpu_model(),
                      "cpu_affinity": args.cpu, "repeats": args.repeats,
                      "frames": args.frames, "buttons": BUTTONS,
                      "hold_frames": 12, "release_frames": 12,
@@ -140,10 +126,8 @@ def run(args):
             for backend in backends:
                 rows = [r["seconds"] for r in report["samples"]
                         if (r["scenario"], r["mode"], r["backend"]) == (state.stem, mode, backend)]
-                median = statistics.median(rows)
                 report["summary"].append({"scenario": state.stem, "mode": mode, "backend": backend,
-                                          "median_seconds": median, "min_seconds": min(rows),
-                                          "max_seconds": max(rows), "fps": args.frames / median})
+                                          **timing(rows, args.frames)})
     report["metadata"]["load_average_end"] = os.getloadavg()
     args.output.parent.mkdir(parents=True, exist_ok=True)
     args.output.write_text(json.dumps(report, indent=2) + "\n")

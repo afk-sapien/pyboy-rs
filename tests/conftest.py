@@ -1,8 +1,8 @@
-"""Load the pinned pure Python source as an independent behavioral oracle,
-and check digests of pyboy-rs's own output where no oracle applies."""
+"""The pinned PyBoy 2.7.0 source as an oracle, and saved digests where no oracle applies."""
 
 import hashlib
 import importlib.util
+import io
 import json
 import logging
 import math
@@ -16,6 +16,16 @@ ROOT = Path(__file__).resolve().parents[1]
 REFERENCE = ROOT / "reference/pyboy-2.7.0/pyboy/core"
 DIGESTS = Path(__file__).resolve().parent / "digests" / "digests.json"
 UPDATE = "python -m pytest --update-digests"
+
+
+def fix_checksum(rom):
+    rom[0x14d] = (-sum(rom[0x134:0x14d]) - 25) & 255
+
+
+def saved_state(emulator):
+    stream = io.BytesIO()
+    emulator.save_state(stream)
+    return stream.getvalue()
 
 
 def pytest_addoption(parser):
@@ -110,8 +120,7 @@ def pytest_terminal_summary(terminalreporter):
 
 
 class Digests:
-    """Checks the digests one test saves, by name, in the order it reaches
-    them."""
+    """The named digests of one test."""
 
     def __init__(self, store, key):
         self.store = store
@@ -119,8 +128,7 @@ class Digests:
         self.seen = store.recorded.setdefault(key, {})
 
     def check(self, name, *parts):
-        """Compare the SHA-256 digest of `parts` with the one saved under
-        `name`. Bytes go in as they are, anything else as its repr."""
+        """Compare the SHA-256 of `parts` with the one saved under `name`. Non-bytes are hashed as their repr."""
         digest = hashlib.sha256()
         for part in parts:
             if isinstance(part, (bytearray, memoryview)):
@@ -146,8 +154,7 @@ class Digests:
 
 @pytest.fixture
 def digests(request):
-    """Digests of pyboy-rs's own output, for checks where pyboy-rs follows the
-    hardware and PyBoy 2.7.0 does not, so PyBoy cannot say what is right."""
+    """Digests of pyboy-rs's own output, for where it follows the hardware and PyBoy 2.7.0 does not."""
     return Digests(STORE, digest_key(request.node))
 
 
@@ -208,8 +215,7 @@ class FlatBus:
 def compare_cpu(native, reference, **expected):
     """Compare every CPU field with PyBoy's, except those given in `expected`.
 
-    PyBoy has no EI delay and no halt bug, so their fields are expected clear
-    unless given.
+    PyBoy has no EI delay and no halt bug, so those fields default to clear.
     """
     for key, value in native.state().items():
         if key in expected:

@@ -1,13 +1,7 @@
 name: Wheels
 
-# Builds the sdist and five wheels, smoke-tests every wheel, and assembles the
-# release files (six packages, SHA256SUMS.txt and the CHANGELOG notes).
-#
-# - A pushed tag vX.Y.Z publishes a GitHub release with those files. The tag must
-#   equal the version in Cargo.toml and pyproject.toml, or nothing is built.
-# - A manual run (workflow_dispatch) is a dry run: it builds, tests and uploads the
-#   files as workflow artifacts only. It never creates, edits or uploads to a release.
-# - PyPI is never published from a tag. It is an opt-in manual input, off by default.
+# A pushed tag vX.Y.Z publishes a GitHub release. A manual run only uploads workflow artifacts,
+# and publishes to PyPI if publish_pypi is set.
 on:
   push:
     tags: ['v*']
@@ -137,12 +131,8 @@ jobs:
       - uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97  # v7.0.0
         with:
           python-version: '3.12'
-      # The Linux x86_64 wheel is built with the committed PGO profile and the
-      # Rust toolchain it was recorded with (pgo/profile.txt). The profile only
-      # matches that toolchain and target, so the other wheels build without it.
-      # A stale profile is still safe, it only loses speed. A tag build fails on
-      # one so no release ships without PGO. A manual run only warns. See
-      # docs/RELEASING.md.
+      # The profile only matches the toolchain and target it was recorded with, so the other wheels
+      # build without it. A stale one only loses speed. See docs/RELEASING.md.
       - name: Use the PGO profile
         id: pgo
         if: matrix.name == 'linux-x86_64'
@@ -160,8 +150,8 @@ jobs:
           fi
           echo "toolchain=$(sed -n 's/^toolchain=//p' pgo/profile.txt)" >> "$GITHUB_OUTPUT"
           echo "RUSTFLAGS=-Cprofile-use=$GITHUB_WORKSPACE/pgo/linux-x86_64.profdata -Cllvm-args=-pgo-warn-missing-function" >> "$GITHUB_ENV"
-      # Pinned: maturin 1.16 writes the manylinux tags in the other order, which
-      # changes the wheel names the release job and the README expect.
+      # Pinned: maturin 1.16 writes the manylinux tags in the other order, which changes the wheel
+      # names that the assemble job and the README expect.
       - uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b  # v1.51.0
         with:
           maturin-version: v1.15.0
@@ -266,9 +256,7 @@ jobs:
 
   assemble:
     name: release files
-    # Runs on a tag push and on a dry run. Its artifact `release-files` is exactly
-    # what the release job attaches: six packages, SHA256SUMS.txt (and notes.md,
-    # which becomes the release body).
+    # The release job attaches the `release-files` artifact, with notes.md as the release body.
     needs: [version, wheels, sdist, smoke, smoke-sdist]
     runs-on: ubuntu-latest
     permissions:
@@ -315,7 +303,6 @@ jobs:
 
   release:
     name: GitHub release
-    # Only a pushed v* tag reaches this job. A manual run (dry run) never does.
     if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
     needs: [version, assemble]
     runs-on: ubuntu-latest
@@ -364,7 +351,6 @@ jobs:
 
   publish:
     name: publish to PyPI
-    # Opt-in only: a manual run with publish_pypi=true. Never on a tag or a pull request.
     if: github.event_name == 'workflow_dispatch' && inputs.publish_pypi
     needs: [version, assemble]
     runs-on: ubuntu-latest

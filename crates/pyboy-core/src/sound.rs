@@ -4,8 +4,7 @@ use crate::MAX_CYCLES;
 use crate::channel_clock;
 use crate::channels::{NoiseChannel, SweepChannel, ToneChannel, WaveChannel};
 
-// Equivalent to value.ceil() as i64, including saturation and NaN handling.
-// Baseline x86 builds otherwise call libm for every scheduler update.
+// Same as `value.ceil() as i64`, which calls libm on baseline x86 builds.
 #[inline]
 fn ceil_cycles(value: f64) -> i64 {
     let whole = value as i64;
@@ -27,8 +26,7 @@ impl Deadline {
     }
     #[inline]
     fn get(&mut self, source: f64) -> i64 {
-        // Compare the source so direct register/state restoration cannot leave
-        // a stale derived value. The cache is not part of checkpoint data.
+        // A state load sets the f64 targets directly. This cache is not saved.
         if self.source != source {
             self.source = source;
             self.rounded = ceil_cycles(source);
@@ -72,10 +70,8 @@ mod lag_tests {
     use super::*;
     use crate::channel_clock::tests::Lcg;
 
-    // The tick before the lag: every channel runs the generated loop on
-    // every tick, and samples mix with branches. It also compares the clock
-    // with the f64 targets directly, so it checks the whole number deadlines
-    // of the tick loop too.
+    // Reference tick: every channel runs its own loop on every tick, and the
+    // clock is compared with the f64 targets directly.
     fn eager_tick(sound: &mut Sound, absolute_cycles: i64) {
         let mut cycles = absolute_cycles - sound.last_cycles;
         sound.last_cycles = absolute_cycles;
@@ -187,15 +183,8 @@ mod lag_tests {
         }
     }
 
-    // Random register traffic triggers channels, turns their DACs off, runs
-    // out their lengths, sweeps periods past the top, changes periods and
-    // noise widths while a channel is off, and powers the chip down and up.
-    // The lagging sound has to give the same registers, samples and clocks
-    // after every step, and the same channel state once it settles.
-    // Only a loaded state can hold a timer at zero or a sample deadline
-    // behind the clock. The first pass of the tick then runs no cycles but
-    // still reloads that timer, and a frame step in the same pass sweeps the
-    // period, so the reload has to happen before the sweep.
+    // Only a loaded state can hold a timer at zero or a sample deadline behind
+    // the clock. The reload has to happen before the sweep in the same pass.
     #[test]
     fn a_timer_at_zero_reloads_in_a_pass_of_no_cycles() {
         let mut lagging = Sound::new(true, 48000, false).unwrap();
@@ -306,9 +295,8 @@ mod lag_tests {
 pub struct Sound {
     sample_deadline: Deadline,
     frame_deadline: Deadline,
-    // Cycles a disabled channel's timer has not run yet, by register block:
-    // sweep, tone, wave, noise. See `advance_channels`. Not checkpoint data:
-    // the state codec runs them first.
+    // Cycles a disabled channel's timer has not run yet: sweep, tone, wave,
+    // noise. Not saved in the state, whose codec runs them first.
     lag: [i64; 4],
     dividers: [channel_clock::Divider; 4],
     pub sweepchannel: SweepChannel,
@@ -378,8 +366,8 @@ impl Sound {
     }
 
     pub fn reset_apu_div(&mut self) {
-        // Like tick, do nothing with sound off. Resetting to MAX_CYCLES would put the
-        // target behind a loaded state's large sound clock and fail state validation.
+        // With sound off, MAX_CYCLES here could fall behind a loaded state's sound
+        // clock and fail state validation.
         if self.emulate {
             self.cycles_target_512hz = (self.cycles + 8192) as f64;
         }
@@ -456,12 +444,10 @@ impl Sound {
         }
     }
 
-    /// Whether a tick to `absolute_cycles` in single speed would start or
-    /// finish a 512 Hz frame sequencer step. A step is found at the start of
-    /// the first tick that begins at or past its target and lands at the end
-    /// of that tick, so the scheduler has to tick at both of those points.
-    /// Other ticks only advance the channels in closed form and take samples
-    /// at fixed deadlines, so it can merge them.
+    /// Whether a tick to `absolute_cycles` in single speed would start or finish
+    /// a 512 Hz frame sequencer step. A step is found at the start of the first
+    /// tick that begins at or past its target and lands at that tick's end, so
+    /// the scheduler has to tick at both points. It can merge other ticks.
     #[inline]
     pub fn frame_step_due(&self, absolute_cycles: i64) -> bool {
         self.emulate
@@ -479,12 +465,10 @@ impl Sound {
         self.last_cycles - self.cycles + self.cycles_target_512hz.ceil() as i64
     }
 
-    /// PyBoy compares `cycles_to_interrupt`, a reading of the sound clock,
-    /// with deadlines of the other devices that count from now. A tick in
-    /// single speed sets it to the rounded up sample or frame sequencer
-    /// target, and both targets only grow. Returns true when neither the
-    /// value now nor any value a tick could leave is below `bound`, so a
-    /// skipped tick cannot change the length of the next slice.
+    /// Whether neither `cycles_to_interrupt` nor any value a single speed tick
+    /// could leave in it is below `bound`, so a skipped tick cannot change the
+    /// next slice's length. PyBoy compares it, a sound clock reading, with the
+    /// other devices' deadlines, which count from now. The targets only grow.
     #[inline]
     pub fn deadline_settled(&self, bound: u64) -> bool {
         if !self.emulate {
@@ -511,12 +495,10 @@ impl Sound {
         }
     }
 
-    /// The tick loop. The clock and the sample target live in locals, which
-    /// the audio buffer stores cannot alias, and the f64 targets are compared
-    /// as their rounded up cycles: for a whole number c and a finite x,
-    /// c >= x exactly when c >= x.ceil(). State validation keeps both targets
-    /// finite and the clock below 2^53, so `c as f64` is exact too. Every
-    /// f64 target is still the same sum of the same steps as before.
+    /// The tick loop. Clock and sample target are locals, which the audio buffer
+    /// stores cannot alias. For a whole c and a finite x, c >= x exactly when
+    /// c >= x.ceil(), so the targets compare as whole cycles. State validation
+    /// keeps them finite and the clock below 2^53, where `c as f64` is exact.
     #[inline(always)]
     fn run(&mut self, mut cycles: i64) {
         let mut clock = self.cycles;
@@ -601,20 +583,16 @@ impl Sound {
         }
     }
 
-    /// Runs the channel timers `elapsed` cycles, or adds that to the lag of a
-    /// disabled channel. Nothing reads a disabled channel's timer, waveform
-    /// position or noise register: its sample and wave RAM access do not use
-    /// them, and only a trigger, which is a register write, enables it again.
-    /// So the lag runs when a register write, a sweep or the state codec
-    /// needs it (`run_lag`). A timer at or below zero, which only a new or
-    /// loaded state holds, reloads even in a tick of no cycles, so such a
-    /// channel runs now. A lag of zero is then always a tick that changes
-    /// nothing.
+    /// Runs the channel timers `elapsed` cycles, or adds that to a disabled
+    /// channel's lag. Nothing reads a disabled channel's timer, waveform position
+    /// or noise register until a register write, a sweep or the state codec,
+    /// which call `run_lag` first. A timer at or below zero, which only a new or
+    /// loaded state holds, reloads even in a tick of no cycles, so it runs now.
     #[inline(always)]
     fn advance_channels(&mut self, elapsed: i64) {
         let [sweep, tone, wave, noise] = &mut self.dividers;
         if self.sweepchannel.enable != 0 || self.sweepchannel.periodtimer <= 0 {
-            channel_clock::advance_sweep(&mut self.sweepchannel, elapsed, sweep);
+            channel_clock::advance_tone(&mut self.sweepchannel, elapsed, sweep);
         } else {
             self.lag[0] += elapsed;
         }
@@ -635,11 +613,9 @@ impl Sound {
         }
     }
 
-    /// Runs the cycles one channel lags, by register block. A timer run in
-    /// parts with one period ends where one run over their sum ends: after
-    /// its first reload it stays in 1..=period, and the reload count follows
-    /// from the total. So this runs before anything changes the period, the
-    /// noise width or the channel state.
+    /// Runs the cycles one channel lags. Call it before anything changes the
+    /// period, the noise width or the channel state: one run over the sum equals
+    /// the separate ticks only while those stay the same.
     #[inline]
     fn run_lag(&mut self, channel: usize) {
         let cycles = std::mem::take(&mut self.lag[channel]);
@@ -648,15 +624,15 @@ impl Sound {
         }
         let divider = &mut self.dividers[channel];
         match channel {
-            0 => channel_clock::advance_sweep(&mut self.sweepchannel, cycles, divider),
+            0 => channel_clock::advance_tone(&mut self.sweepchannel, cycles, divider),
             1 => channel_clock::advance_tone(&mut self.tonechannel, cycles, divider),
             2 => channel_clock::advance_wave(&mut self.wavechannel, cycles, divider),
             _ => channel_clock::advance_noise(&mut self.noisechannel, cycles, divider),
         }
     }
 
-    /// Brings every channel timer up to date. Code that reads or replaces
-    /// the channel fields directly, such as the state codec, calls this first.
+    /// Brings every channel timer up to date. Call it before reading or
+    /// replacing channel fields directly.
     pub fn settle_channels(&mut self) {
         for channel in 0..4 {
             self.run_lag(channel);
@@ -682,8 +658,7 @@ impl Sound {
         let mut left = 0;
         let mut right = 0;
         if self.poweron != 0 {
-            // The value of `NoiseChannel::sample`, without a branch on the
-            // random low bit of the noise register.
+            // `NoiseChannel::sample` without a branch on the random low bit.
             let noise = &self.noisechannel;
             let noise_on = i64::from(noise.enable != 0) & !noise.shiftregister & 1;
             let values = [

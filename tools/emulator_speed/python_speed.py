@@ -2,10 +2,9 @@
 
 Usage: python -I python_speed.py BACKEND ROM FRAMES PICTURE MODE
 
-BACKEND is pyboy_rs or pyboy. PICTURE 0 runs all frames in one
-tick(FRAMES, False, False) call. PICTURE 1 calls tick(1, True, False) once per
-frame, so every frame is drawn. No call takes sound samples. MODE picks the
-constructor options:
+BACKEND is pyboy_rs or pyboy. PICTURE 0 runs all frames in one call and draws
+none. PICTURE 1 draws every frame, one call each. MODE picks the constructor
+options:
 
   sound    defaults, so the sound hardware is emulated
   nosound  sound_emulated=False

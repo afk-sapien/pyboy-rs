@@ -11,8 +11,7 @@ name = "_native"
 crate-type = ["cdylib"]
 
 [features]
-# Component and frame timing instrumentation. Off in release wheels: it adds work to the
-# emulation loop. Build with `maturin build --release --features profile` to enable it.
+# Component and frame timing. Off in release wheels because it adds work to the emulation loop.
 profile = ["pyboy-core/profile"]
 
 [dependencies]

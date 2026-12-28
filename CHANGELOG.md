@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Rust only: the seven `SweepChannel::tone_*` methods are gone. Their calls
+  are now on `sweep.tone`, such as `sweep.tone.tick(cycles)`.
+
 ## 0.2.1
 
 This release fixes save states, RAM and bank switching on cartridge types

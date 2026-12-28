@@ -1,8 +1,8 @@
-//! The EI delay and the halt bug, run through `Cpu::tick` on a flat bus.
-//! Each case is the same at every slice length, since interrupts are taken
-//! only between slices. Dispatch runs on a machine, since a push onto IE
-//! needs the real IE register, and so do the requests IO writes make.
+//! Each EI and HALT case must be the same at every slice length, since
+//! interrupts are taken only between slices. Dispatch and IO writes run on a
+//! machine, since they need the real IE and IF registers.
 use pyboy_core::{
+    cartridge::header_checksum,
     cpu::{Cpu, FlatBus},
     mb::Machine,
 };
@@ -63,8 +63,7 @@ fn ei_lets_exactly_one_instruction_run_first() {
 
 #[test]
 fn an_ei_that_ends_a_slice_still_runs_the_next_instruction_first() {
-    // EI fills the first slice, and an interrupt requested before the next
-    // slice waits for the NOP after it.
+    // EI fills the first slice. An interrupt requested then waits for the NOP.
     let (mut cpu, mut bus) = cpu_running(&[0xfb, 0x00], false, false);
     cpu.tick(&mut bus, 4).unwrap();
     assert!(!cpu.interrupt_master_enable && cpu.ime_pending);
@@ -91,8 +90,7 @@ fn ei_then_halt_returns_to_the_halt_when_an_interrupt_is_pending() {
     }
 }
 
-/// `program`, then JR -2, so a long slice spins there instead of running
-/// round the address space back into the program.
+/// JR -2 after `program` keeps a long slice from wrapping round into it again.
 fn then_spin(program: &[u8]) -> Vec<u8> {
     [program, &[0x18, 0xfe]].concat()
 }
@@ -141,9 +139,8 @@ fn halt_with_ime_clear_and_nothing_pending_halts_and_wakes_without_the_bug() {
     }
 }
 
-/// Mooneye intr_2_mode0_timing and hblank_ly_scx_timing-GS: a halted CPU
-/// wakes on a machine cycle, so an interrupt flagged partway through one is
-/// taken as that machine cycle ends.
+/// Mooneye intr_2_mode0_timing and hblank_ly_scx_timing-GS: an interrupt
+/// flagged partway through a machine cycle is taken as that cycle ends.
 #[test]
 fn a_halted_cpu_wakes_on_a_machine_cycle() {
     for (halted_for, taken) in [(5, 8), (6, 8), (7, 8), (8, 8), (9, 12)] {
@@ -182,9 +179,7 @@ fn machine_running(code: &[u8]) -> Machine {
     rom[0x100..0x150].copy_from_slice(&DEMO[0x100..0x150]);
     rom[0x143] = 0;
     rom[0x147..0x14a].fill(0);
-    rom[0x14d] = rom[0x134..0x14d]
-        .iter()
-        .fold(0u8, |sum, byte| sum.wrapping_sub(*byte).wrapping_sub(1));
+    rom[0x14d] = header_checksum(&rom);
     for at in [0x00, 0x40, 0x48, 0x50, 0x58, 0x60] {
         rom[at..at + 2].copy_from_slice(&[0x18, 0xfe]);
     }
@@ -247,15 +242,13 @@ fn an_if_write_is_taken_before_the_next_instruction() {
         m.cpu.tick(&mut m.mb, 456).unwrap();
         m
     };
-    // The slice ends after the write, and the next one takes the timer
-    // interrupt with INC B still to run.
+    // The next slice takes the timer interrupt with INC B still to run.
     let mut m = run(true);
     assert_eq!((m.cpu.pc, m.cpu.b), (0x204, 0));
     m.cpu.tick(&mut m.mb, 456).unwrap();
     let returns_to = u16::from_le_bytes([m.read(0xfffc), m.read(0xfffd)]);
     assert_eq!((m.cpu.pc, returns_to, m.cpu.b), (0x50, 0x204, 0));
-    // With IME clear the slice still ends there, and the next one takes
-    // nothing and runs INC B.
+    // With IME clear the slice still ends there, and the next runs INC B.
     let mut m = run(false);
     assert_eq!((m.cpu.pc, m.cpu.b), (0x204, 0));
     m.cpu.tick(&mut m.mb, 456).unwrap();
@@ -263,8 +256,7 @@ fn an_if_write_is_taken_before_the_next_instruction() {
 }
 
 /// Mooneye stat_lyc_onoff: turning the LCD on compares LY 0 with LYC at the
-/// write, and a match with the LY=LYC source on requests the STAT interrupt
-/// there, so it is taken before the next instruction.
+/// write, and a match requests the STAT interrupt there.
 #[test]
 fn a_write_that_raises_the_stat_line_requests_at_once() {
     #[rustfmt::skip]

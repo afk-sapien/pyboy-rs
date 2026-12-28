@@ -4,26 +4,19 @@
     python -I tools/icount.py count BENCHMARK --game NAME ROM STATE [--game ...] --out RESULT
     python -I tools/icount.py compare BASE HEAD
 
-The emulator is deterministic, so a run retires the same instructions every
-time it runs one binary, whatever else the machine is doing. Wall time on a
-shared machine moves by a percent or more between two builds of one source
-(docs/core-speed-design.md), and counts move only with the code. They show a
-change in work that timing cannot tell from noise. docs/benchmarks.md gives
-the bar a change is held to.
+Counts move only with the code, so they show a change that timing cannot tell
+from noise. docs/benchmarks.md gives the bar a change is held to.
 
 build compiles the benchmark.rs example at REF as the default release build
-(no PGO) with the toolchain in pgo/profile.txt, and copies it to OUT. It
-builds in a temporary worktree with this checkout's benchmark.rs, so both
-sides of a comparison run the same driver. REF "." builds this checkout as it
-is, with any local changes. --driver gives another benchmark.rs, for a REF
-whose core lacks a call the current one makes.
+(no PGO) with the toolchain in pgo/profile.txt, and copies it to OUT. It uses
+this checkout's benchmark.rs, so both sides of a comparison run the same
+driver. REF "." builds this checkout with any local changes. --driver gives
+another benchmark.rs, for a REF whose core lacks a call the current one makes.
 
-count runs BENCHMARK under Cachegrind for each game and mode, once for the
-mode's frames and once for none, and keeps the difference: the work of the
-frames alone, without loading the ROM and state. A cartridge clock is locked
-at CLOCK_AT and moves only with the frames played. --cache adds Cachegrind's
-cache and branch simulation. RESULT holds the counts, the hashes of the
-outputs and the SHA-256 of BENCHMARK, the ROMs and the states, never ROM or
+count runs each game and mode under Cachegrind, once for the mode's frames and
+once for none, and keeps the difference, which leaves out loading. A cartridge
+clock is locked at CLOCK_AT and moves only with the frames played. --cache adds
+cache and branch simulation. RESULT holds counts and hashes, never ROM or
 state data.
 
 compare prints each cell's change from BASE to HEAD and exits 1 when a cell's
@@ -48,8 +41,8 @@ DRIVER = "crates/pyboy-core/examples/benchmark.rs"
 FRAMES = {"batch": 24000, "frame": 12000, "audio": 6000, "render": 6000}
 # The instant tools/pgo_play.py locks a cartridge clock at.
 CLOCK_AT = 1796083200.0
-# Two counts of one binary differ by a few hundred instructions at most (the
-# driver reads its own memory use at start). A smaller change is no change.
+# Percent. Counts of one binary differ by a few hundred instructions, since the driver reads its own
+# memory use at start.
 SAME = 0.01
 # Columns for the simulated events, as sums of Cachegrind's event names.
 SIMULATED = {

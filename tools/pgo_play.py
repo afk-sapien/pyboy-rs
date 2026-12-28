@@ -31,8 +31,7 @@ import time
 
 SNAPSHOT_EVERY = 30
 LISTEN_SHARE = 0.2
-# The Unix time a cartridge clock reads at the start of each run: 2026-12-01
-# 00:00 UTC, after the play states were made, so no game sees its clock go back.
+# 2026-12-01 00:00 UTC, after the play states were made, so no game sees its clock go back.
 CLOCK_AT = 1796083200.0
 WINDOW = 32
 MIN_SPREAD = 8
@@ -74,7 +73,7 @@ def script(seed, frames):
 
 
 def snapshot(emu, cgb):
-    """Read memory the way PokeSim's snapshot does: WRAM blocks and single bytes."""
+    """Read memory the way PokeSim's snapshot does."""
     memory = emu.memory
     total = len(memory.read_bytes(0xC000, 0xE000))
     total += len(memory.read_bank_bytes(1, 0xD000, 0xE000))
@@ -132,8 +131,7 @@ def play(groups, frames):
 
 
 def holds_data(block):
-    """True when a block has at least 3 distinct byte values and at least
-    MIN_SPREAD bytes that differ from its most common byte."""
+    """False for fill with one or two small values, which counters in a profile match by chance."""
     values = set(block)
     return len(values) > 2 and len(block) - max(block.count(value) for value in values) >= MIN_SPREAD
 
