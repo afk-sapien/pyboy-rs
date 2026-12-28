@@ -31,9 +31,9 @@ macOS x86_64 and arm64, Windows amd64), the sdist and `SHA256SUMS.txt`. Pin the
 URL and hash, and pip refuses a file whose hash differs:
 
 ```sh
-base=https://github.com/afk-sapien/pyboy-rs/releases/download/v0.2.0
+base=https://github.com/afk-sapien/pyboy-rs/releases/download/v0.2.1
 curl -fsSLO "$base/SHA256SUMS.txt"
-wheel=pyboy_rs-0.2.0-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
+wheel=pyboy_rs-0.2.1-cp311-abi3-manylinux_2_17_x86_64.manylinux2014_x86_64.whl
 sha=$(grep " $wheel\$" SHA256SUMS.txt | cut -d' ' -f1)
 python -m pip install "pyboy-rs @ $base/$wheel#sha256=$sha"
 ```
